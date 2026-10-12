@@ -67,9 +67,9 @@ export function ReviewApprovalTab({ reviewRecords, onUpdateRecords, onApproveRun
   };
 
   const handleConfirmCheckerApproval = () => {
+    // The parent shows the success/error toast once the backend responds
     onApproveRun();
     setIsMakerCheckerModalOpen(false);
-    toast.success('Payroll approved by Checker. Locked against edits and ready for Bank Transfer.');
   };
 
   const totalGross = reviewRecords.reduce((sum, r) => sum + r.grossPay, 0);

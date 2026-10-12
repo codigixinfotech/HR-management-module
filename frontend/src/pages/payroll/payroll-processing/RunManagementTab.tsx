@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Calendar,
   Play,
@@ -33,6 +33,13 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { toast } from 'sonner';
+import {
+  getPayrollSettingsCompanyId,
+  hydratePayrollSettings,
+  usePayrollSettingsSnapshot,
+} from '../payroll-settings-store';
+import { payrollSettingsApi } from '@/api/payroll';
+import { Switch } from '@/components/ui/switch';
 import type { PayrollRunItem, PayrollRunStatus, PayrollRunType, SalaryCycleConfig } from './types';
 import {
   getCompanyCycleConfig,
@@ -62,14 +69,17 @@ interface RunManagementTabProps {
   ) => Promise<void>;
   onAdvanceStatus?: (nextStatus: PayrollRunStatus) => Promise<void>;
   onOpenWizard?: (run: PayrollRunItem, initialStep?: number) => void;
+  /** Downloads the salary register for a run */
+  onExportRegister?: (run: PayrollRunItem) => Promise<void>;
+  /** Moves the selected run one step back; resolves false if rejected */
+  onRevertRun?: (reason: string) => Promise<boolean>;
 }
 
 const STEPS: Array<{ key: PayrollRunStatus; label: string; desc: string }> = [
   { key: 'DRAFT', label: '1. Draft', desc: 'Pre-run inputs' },
   { key: 'CALCULATED', label: '2. Calculated', desc: 'Wages computed' },
-  { key: 'APPROVED', label: '3. Approved', desc: 'Payroll sign-off' },
-  { key: 'LOCKED', label: '4. Locked', desc: 'Finalized ledger' },
-  { key: 'PAID', label: '5. Paid', desc: 'Disbursed / Cleared' },
+  { key: 'APPROVED', label: '3. Approved', desc: 'Signed off & locked' },
+  { key: 'PAID', label: '4. Paid', desc: 'Disbursed / Cleared' },
 ];
 
 const MONTH_NAMES = [
@@ -112,6 +122,8 @@ export function RunManagementTab({
   onCreateRun,
   onAdvanceStatus,
   onOpenWizard,
+  onExportRegister,
+  onRevertRun,
 }: RunManagementTabProps) {
   const [isNewRunModalOpen, setIsNewRunModalOpen] = useState(false);
   const [isRevertModalOpen, setIsRevertModalOpen] = useState(false);
@@ -130,6 +142,31 @@ export function RunManagementTab({
   // Salary Cycle Policy & Selection State
   const [isCyclePolicyModalOpen, setIsCyclePolicyModalOpen] = useState(false);
   const [companyCycleConfig, setCompanyCycleConfig] = useState<SalaryCycleConfig>(() => getCompanyCycleConfig());
+  const [isSavingCyclePolicy, setIsSavingCyclePolicy] = useState(false);
+  // Process controls (month order, maker-checker, variance threshold, auto-publish)
+  const [controls, setControls] = useState({
+    enforceSequence: true,
+    requireDifferentApprover: true,
+    varianceThresholdPercent: 10,
+    autoPublishOnPaid: true,
+    unmarkedAttendance: 'PAY' as 'PAY' | 'LOP',
+  });
+
+  // Pick up the company's salary cycle once it loads from the server
+  const settingsSnapshot = usePayrollSettingsSnapshot();
+  useEffect(() => {
+    if (settingsSnapshot?.processControls) setControls(settingsSnapshot.processControls);
+    if (!settingsSnapshot?.salaryCycle) return;
+    const cfg = settingsSnapshot.salaryCycle;
+    setCompanyCycleConfig(cfg);
+    setPolicyStartDay(cfg.startDay);
+    setPolicyStartMonthOffset(cfg.startMonthOffset);
+    setPolicyEndDay(cfg.endDay);
+    setPolicyPayDay(cfg.payDay);
+    setPolicyPayMonthOffset(cfg.payMonthOffset);
+    updateCycleDates(newMonth, newYear, cfg);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsSnapshot]);
 
   // Policy Modal direct day selection state
   const [policyStartDay, setPolicyStartDay] = useState(companyCycleConfig.startDay);
@@ -191,7 +228,7 @@ export function RunManagementTab({
     }
   };
 
-  const handleSaveCompanyCyclePolicy = () => {
+  const handleSaveCompanyCyclePolicy = async () => {
     const updatedPolicy: SalaryCycleConfig = {
       startDay: Number(policyStartDay),
       startMonthOffset: policyStartMonthOffset,
@@ -199,11 +236,25 @@ export function RunManagementTab({
       payDay: Number(policyPayDay),
       payMonthOffset: policyPayMonthOffset,
     };
-    saveCompanyCycleConfig(updatedPolicy);
-    setCompanyCycleConfig(updatedPolicy);
-    updateCycleDates(newMonth, newYear, updatedPolicy);
-    toast.success('Company salary cycle policy updated successfully.');
-    setIsCyclePolicyModalOpen(false);
+    if (!(controls.varianceThresholdPercent >= 0)) {
+      toast.error('The variance threshold must be zero or more.');
+      return;
+    }
+    setIsSavingCyclePolicy(true);
+    try {
+      const saved = await saveCompanyCycleConfig(updatedPolicy);
+      const companyId = getPayrollSettingsCompanyId();
+      const doc = await payrollSettingsApi.update(companyId, { processControls: controls });
+      hydratePayrollSettings(companyId, doc);
+      setCompanyCycleConfig(saved);
+      updateCycleDates(newMonth, newYear, saved);
+      toast.success('Pay cycle and payroll controls saved.');
+      setIsCyclePolicyModalOpen(false);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to save the salary cycle');
+    } finally {
+      setIsSavingCyclePolicy(false);
+    }
   };
 
   const applyQuickPreset = (
@@ -282,62 +333,30 @@ export function RunManagementTab({
     toast.success(`Payroll run "${newRun.title}" created with cycle ${cycleStartDate} to ${cycleEndDate}.`);
   };
 
+  // Status changes go through the server; the run list refreshes from it
   const handleAdvanceStatus = async (nextStatus: PayrollRunStatus) => {
-    if (onAdvanceStatus) {
-      await onAdvanceStatus(nextStatus);
-    }
-
-    const updated = runs.map((r) => {
-      if (r.id === selectedRun.id) {
-        const item: PayrollRunItem = { ...r, status: nextStatus };
-        if (nextStatus === 'APPROVED') {
-          item.approvedAt = new Date().toISOString();
-          item.approvedBy = 'Finance Controller (Checker)';
-        } else if (nextStatus === 'LOCKED') {
-          item.lockedAt = new Date().toISOString();
-          item.lockedBy = 'Payroll Admin';
-        } else if (nextStatus === 'PAID') {
-          item.paidAt = new Date().toISOString();
-          item.paidBy = 'Direct Bank Transfer / Manual Mark';
-          item.isBankTransferDone = true;
-        }
-        return item;
-      }
-      return r;
-    });
-
-    onUpdateRuns(updated);
-    const current = updated.find((r) => r.id === selectedRun.id);
-    if (current) onSelectRun(current);
-    toast.success(`Payroll run status advanced to ${nextStatus}.`);
+    if (onAdvanceStatus) await onAdvanceStatus(nextStatus);
   };
 
-  const handleRevert = () => {
-    if (!revertReason.trim()) {
-      toast.error('Please specify a reason for reverting this payroll run.');
+  const handleRevert = async () => {
+    if (revertReason.trim().length < 5) {
+      toast.error('Give a reason (at least 5 characters) for reverting this payroll run.');
       return;
     }
-
-    const updated = runs.map((r) => {
-      if (r.id === selectedRun.id) {
-        return {
-          ...r,
-          status: 'DRAFT' as PayrollRunStatus,
-        };
-      }
-      return r;
-    });
-
-    onUpdateRuns(updated);
-    const current = updated.find((r) => r.id === selectedRun.id);
-    if (current) onSelectRun(current);
-    setIsRevertModalOpen(false);
-    toast.warning(`Payroll run reverted to DRAFT. Reason: ${revertReason}`);
-    setRevertReason('');
+    if (!onRevertRun) return;
+    const ok = await onRevertRun(revertReason.trim());
+    if (ok) {
+      setIsRevertModalOpen(false);
+      setRevertReason('');
+    }
   };
 
-  const handleExportSalaryRegister = () => {
-    toast.success(`Salary Register exported for ${selectedRun.title} (.xlsx)`);
+  const handleExportSalaryRegister = async () => {
+    if (selectedRun.status === 'DRAFT') {
+      toast.error('Calculate the payroll run before exporting its salary register.');
+      return;
+    }
+    if (onExportRegister) await onExportRegister(selectedRun);
   };
 
   const handleCalculateRow = (run: PayrollRunItem, e: React.MouseEvent) => {
@@ -441,161 +460,6 @@ export function RunManagementTab({
 
   return (
     <div className="space-y-6">
-      {/* ── ACTIVE RUN STATUS LIFECYCLE STEPPER ── */}
-      <Card className="border-indigo-200 dark:border-indigo-900/60 shadow-sm bg-gradient-to-r from-card via-indigo-50/20 to-card">
-        <CardContent className="p-5 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b pb-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-base font-bold text-foreground">{selectedRun.title}</h3>
-                <Badge
-                  variant="outline"
-                  className={`text-[10px] font-bold ${
-                    selectedRun.status === 'PAID'
-                      ? 'border-emerald-300 text-emerald-700 bg-emerald-50'
-                      : selectedRun.status === 'LOCKED'
-                        ? 'border-purple-300 text-purple-700 bg-purple-50'
-                        : selectedRun.status === 'APPROVED'
-                          ? 'border-blue-300 text-blue-700 bg-blue-50'
-                          : 'border-amber-300 text-amber-700 bg-amber-50'
-                  }`}
-                >
-                  {selectedRun.status}
-                </Badge>
-              </div>
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground mt-1">
-                <span className="font-mono font-bold text-foreground">{selectedRun.runCode}</span>
-                <span>•</span>
-                <span className="inline-flex items-center gap-1 text-indigo-700 dark:text-indigo-300 font-semibold bg-indigo-50 dark:bg-indigo-950/40 px-2 py-0.5 rounded-md border border-indigo-200 dark:border-indigo-800">
-                  <CalendarRange className="h-3 w-3" />
-                  Cycle: {selectedRun.startDate ? formatPrettyDate(selectedRun.startDate) : `${selectedRun.monthName} 1`} – {selectedRun.endDate ? formatPrettyDate(selectedRun.endDate) : `${selectedRun.monthName} 30`}
-                  <span className="text-[10px] text-muted-foreground font-mono">({selectedRun.totalCycleDays || 30} Days)</span>
-                </span>
-                <span>•</span>
-                <span>Payout: <strong>{selectedRun.payDate ? formatPrettyDate(selectedRun.payDate) : 'End of Month'}</strong></span>
-                <span>•</span>
-                <span>Headcount: <strong>{selectedRun.headcount} Staff</strong></span>
-              </div>
-            </div>
-
-            {/* Stepper Action Buttons */}
-            <div className="flex flex-wrap items-center gap-2">
-              {selectedRun.status === 'DRAFT' && (
-                <Button
-                  onClick={() => {
-                    if (onOpenWizard) {
-                      onOpenWizard(selectedRun, 1);
-                    } else {
-                      setVerifyingRun(selectedRun);
-                    }
-                  }}
-                  className="h-8 text-xs font-semibold gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
-                >
-                  <Play className="h-3.5 w-3.5 fill-current" /> Calculate Payroll
-                </Button>
-              )}
-
-              {selectedRun.status === 'CALCULATED' && (
-                <>
-                  <Button
-                    onClick={() => {
-                      if (onOpenWizard) {
-                        onOpenWizard(selectedRun, 1);
-                      } else {
-                        onGoToReview();
-                      }
-                    }}
-                    variant="outline"
-                    className="h-8 text-xs font-semibold gap-1.5 border-indigo-300 text-indigo-600 hover:bg-indigo-50 cursor-pointer"
-                  >
-                    <Eye className="h-3.5 w-3.5" /> View Process (Workflow)
-                  </Button>
-                  <Button
-                    onClick={() => handleAdvanceStatus('APPROVED')}
-                    className="h-8 text-xs font-semibold gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
-                  >
-                    <Check className="h-3.5 w-3.5" /> Approve Payroll
-                  </Button>
-                </>
-              )}
-
-              {selectedRun.status === 'UNDER_REVIEW' && (
-                <>
-                  <Button
-                    onClick={() => setIsRevertModalOpen(true)}
-                    variant="outline"
-                    className="h-8 text-xs font-semibold text-rose-600 border-rose-300 hover:bg-rose-50 cursor-pointer"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" /> Revert
-                  </Button>
-                  <Button
-                    onClick={() => handleAdvanceStatus('APPROVED')}
-                    className="h-8 text-xs font-semibold gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
-                  >
-                    <Check className="h-3.5 w-3.5" /> Approve Payroll
-                  </Button>
-                </>
-              )}
-
-              {selectedRun.status === 'APPROVED' && (
-                <Button
-                  onClick={() => handleAdvanceStatus('LOCKED')}
-                  className="h-8 text-xs font-semibold gap-1.5 bg-purple-600 hover:bg-purple-700 text-white"
-                >
-                  <Lock className="h-3.5 w-3.5" /> Lock Payroll Run
-                </Button>
-              )}
-
-              {selectedRun.status === 'LOCKED' && (
-                <Button
-                  onClick={() => handleAdvanceStatus('PAID')}
-                  className="h-8 text-xs font-semibold gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
-                >
-                  <Banknote className="h-3.5 w-3.5" /> Mark as Paid (Bypass Bank File)
-                </Button>
-              )}
-
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleExportSalaryRegister}
-                className="h-8 text-xs font-semibold gap-1.5"
-              >
-                <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" /> Export Register
-              </Button>
-            </div>
-          </div>
-
-          {/* Visual Step Pipeline */}
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
-            {STEPS.map((s, idx) => {
-              const isPast = idx < currentStepIndex;
-              const isCurrent = idx === currentStepIndex;
-              return (
-                <div
-                  key={s.key}
-                  className={`p-2.5 rounded-lg border text-left transition-all ${
-                    isCurrent
-                      ? 'border-indigo-600 bg-indigo-50/60 dark:bg-indigo-950/40'
-                      : isPast
-                        ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/20 text-muted-foreground'
-                        : 'border-border/60 bg-muted/20 opacity-60'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-foreground flex items-center gap-1">
-                      {isPast ? <Check className="h-3 w-3 text-emerald-600" /> : null}
-                      {s.label}
-                    </span>
-                  </div>
-                  <p className="text-[10px] text-muted-foreground mt-0.5">{s.desc}</p>
-                </div>
-              );
-            })}
-          </div>
-        </CardContent>
-      </Card>
-
       {/* ── ALL PAYROLL RUNS DIRECTORY ── */}
       <Card className="border-border/80 shadow-2xs overflow-hidden">
         <CardHeader className="bg-muted/30 px-6 py-3.5 border-b border-border/60 flex flex-row items-center justify-between">
@@ -607,6 +471,15 @@ export function RunManagementTab({
           </div>
 
           <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleExportSalaryRegister}
+              className="h-8 text-xs font-semibold gap-1.5 cursor-pointer"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" /> Export Register
+            </Button>
+
             <Button
               size="sm"
               variant="outline"
@@ -1118,7 +991,8 @@ export function RunManagementTab({
 
             <div className="space-y-1">
               <Label className="text-xs font-semibold">Run Type</Label>
-              <Select value={editRunType} onValueChange={(val: any) => setEditRunType(val)}>
+              {/* Run type is fixed once the run exists */}
+              <Select value={editRunType} onValueChange={(val: any) => setEditRunType(val)} disabled>
                 <SelectTrigger className="h-8 text-xs">
                   <SelectValue />
                 </SelectTrigger>
@@ -1530,6 +1404,58 @@ export function RunManagementTab({
             </div>
           </div>
 
+          {/* Payroll process controls */}
+          <div className="rounded-xl border border-border/80 p-3 space-y-2.5">
+            <p className="text-xs font-bold text-foreground">Payroll controls</p>
+            {([
+              ['enforceSequence', 'Process regular payroll month by month', 'An earlier month must be approved before the next is calculated'],
+              ['requireDifferentApprover', 'Maker-checker approval', 'The person who calculated a run cannot approve it'],
+              ['autoPublishOnPaid', 'Publish payslips when marked paid', 'Otherwise publish them manually after approval'],
+            ] as const).map(([key, label, hint]) => (
+              <label key={key} className="flex items-start justify-between gap-3 text-xs">
+                <span>
+                  <span className="font-semibold text-foreground block">{label}</span>
+                  <span className="text-[10px] text-muted-foreground">{hint}</span>
+                </span>
+                <Switch
+                  checked={controls[key]}
+                  onCheckedChange={(v) => setControls((c) => ({ ...c, [key]: v }))}
+                />
+              </label>
+            ))}
+            <label className="flex items-center justify-between gap-3 text-xs">
+              <span>
+                <span className="font-semibold text-foreground block">Working days with no attendance</span>
+                <span className="text-[10px] text-muted-foreground">Days with no attendance record and no approved leave</span>
+              </span>
+              <Select
+                value={controls.unmarkedAttendance}
+                onValueChange={(v: 'PAY' | 'LOP') => setControls((c) => ({ ...c, unmarkedAttendance: v }))}
+              >
+                <SelectTrigger className="h-7 w-40 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="PAY">Pay as present</SelectItem>
+                  <SelectItem value="LOP">Treat as LOP</SelectItem>
+                </SelectContent>
+              </Select>
+            </label>
+            <label className="flex items-center justify-between gap-3 text-xs">
+              <span>
+                <span className="font-semibold text-foreground block">Variance threshold (%)</span>
+                <span className="text-[10px] text-muted-foreground">Net pay changes above this vs last month are flagged in review</span>
+              </span>
+              <Input
+                type="number"
+                min={0}
+                value={controls.varianceThresholdPercent}
+                onChange={(e) => setControls((c) => ({ ...c, varianceThresholdPercent: Number(e.target.value) }))}
+                className="h-7 w-20 text-xs text-right"
+              />
+            </label>
+          </div>
+
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={() => setIsCyclePolicyModalOpen(false)} className="text-xs">
               Cancel
@@ -1537,6 +1463,7 @@ export function RunManagementTab({
             <Button
               size="sm"
               onClick={handleSaveCompanyCyclePolicy}
+              disabled={isSavingCyclePolicy}
               className="text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
             >
               Save Policy

@@ -33,16 +33,22 @@ import {
   PauseCircle,
   PlayCircle,
   FileSpreadsheet,
+  History,
+  Send,
+  Undo2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type {
   PayrollRunItem,
+  PayrollRunStatus,
   AttendanceLopRecord,
   PreRunCheckItem,
   VariableInputRecord,
   EmployeePayrollReviewRecord,
 } from './types';
 import { formatPrettyDate } from './cycle-utils';
+import type { PayrollAuditEntry, PayrollRunInputPatch } from '@/api/payroll';
+import { Textarea } from '@/components/ui/textarea';
 
 interface PayrollRunWizardModalProps {
   isOpen: boolean;
@@ -52,7 +58,10 @@ interface PayrollRunWizardModalProps {
   attendanceRecords: AttendanceLopRecord[];
   onUpdateAttendance: (records: AttendanceLopRecord[]) => void;
   checklist: PreRunCheckItem[];
-  onResolveCheck: (checkId: string) => void;
+  /** Accept a WARNING and proceed; critical items cannot be accepted */
+  onAcknowledgeCheck: (checkId: string) => void;
+  /** Re-runs the pre-run checks on the server */
+  onReloadChecklist?: () => Promise<void>;
   onGoToStructure?: () => void;
   variableRecords: VariableInputRecord[];
   onUpdateVariable: (records: VariableInputRecord[]) => void;
@@ -60,8 +69,39 @@ interface PayrollRunWizardModalProps {
   onUpdateReview: (records: EmployeePayrollReviewRecord[]) => void;
   onExecuteCalculation: () => Promise<void>;
   onApproveRun?: () => Promise<void>;
+  /** Moves the run one step back with a reason; resolves false if rejected */
+  onRevertRun?: (reason: string) => Promise<boolean>;
+  onPublishRun?: () => Promise<void>;
+  onMarkPaid?: () => Promise<void>;
+  /** Releases a held salary on an approved / paid run */
+  onReleaseHold?: (payslipId: string) => Promise<void>;
+  onLoadAudit?: () => Promise<PayrollAuditEntry[]>;
+  /** Month the review compares net pay against, e.g. "Sep 2026" */
+  varianceComparedWith?: string | null;
+  /** Persists one employee's run inputs; resolves false if the backend rejected it. */
+  onSaveInput?: (employeeId: string, patch: PayrollRunInputPatch) => Promise<boolean>;
+  /** Re-derives attendance/LOP and variable inputs from the backend. */
+  onReloadInputs?: () => Promise<void>;
   isCalculating?: boolean;
 }
+
+// Variable-input fields the wizard edits, mapped to the backend input field they save to
+const VARIABLE_FIELD_TO_INPUT: Partial<Record<keyof VariableInputRecord, keyof PayrollRunInputPatch>> = {
+  overtimeAmount: 'overtimeAmountOverride',
+  performanceBonus: 'performanceBonus',
+  salesIncentive: 'salesIncentive',
+  revisionArrears: 'revisionArrears',
+  oneTimeEarnings: 'oneTimeEarnings',
+  oneTimeDeductions: 'oneTimeDeductions',
+  loanEmiDeduction: 'loanEmiDeduction',
+};
+
+const LIFECYCLE_STEPS: Array<{ key: PayrollRunStatus; label: string; desc: string }> = [
+  { key: 'DRAFT', label: '1. Draft', desc: 'Pre-run inputs' },
+  { key: 'CALCULATED', label: '2. Calculated', desc: 'Wages computed' },
+  { key: 'APPROVED', label: '3. Approved', desc: 'Signed off & locked' },
+  { key: 'PAID', label: '4. Paid', desc: 'Disbursed / Cleared' },
+];
 
 const WIZARD_STEPS = [
   { step: 1, label: 'Attendance & LOP', shortDesc: 'Working days & unpaid leaves', icon: Clock },
@@ -78,7 +118,8 @@ export function PayrollRunWizardModal({
   attendanceRecords,
   onUpdateAttendance,
   checklist,
-  onResolveCheck,
+  onAcknowledgeCheck,
+  onReloadChecklist,
   onGoToStructure,
   variableRecords,
   onUpdateVariable,
@@ -86,6 +127,14 @@ export function PayrollRunWizardModal({
   onUpdateReview,
   onExecuteCalculation,
   onApproveRun,
+  onRevertRun,
+  onPublishRun,
+  onMarkPaid,
+  onReleaseHold,
+  onLoadAudit,
+  varianceComparedWith,
+  onSaveInput,
+  onReloadInputs,
   isCalculating = false,
 }: PayrollRunWizardModalProps) {
   const [currentStep, setCurrentStep] = useState(initialStep);
@@ -93,6 +142,13 @@ export function PayrollRunWizardModal({
   const [reviewSearch, setReviewSearch] = useState('');
   const [attendanceSearch, setAttendanceSearch] = useState('');
   const [variableSearch, setVariableSearch] = useState('');
+  const [fixingCheckId, setFixingCheckId] = useState<string | null>(null);
+  const [isRevertOpen, setIsRevertOpen] = useState(false);
+  const [revertReason, setRevertReason] = useState('');
+  const [isActing, setIsActing] = useState(false);
+  const [audit, setAudit] = useState<PayrollAuditEntry[] | null>(null);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isRechecking, setIsRechecking] = useState(false);
   const [localHeldIds, setLocalHeldIds] = useState<Set<string>>(() => {
     const initial = new Set<string>();
     attendanceRecords.forEach((r) => { if (r.isHeld) initial.add(r.employeeId); });
@@ -121,11 +177,13 @@ export function PayrollRunWizardModal({
   };
 
   // ── STEP 1: ATTENDANCE & LOP HANDLERS ──
+  // Typing only updates the row; the value is saved when the field loses focus.
   const handleLopChange = (recordId: string, newLop: number) => {
     const updated = attendanceRecords.map((r) => {
       if (r.id === recordId) {
-        const lop = Math.max(0, Math.min(r.totalCalendarDays, newLop));
-        const payableDays = Math.max(0, r.totalCalendarDays - lop);
+        const employedDays = r.employedDays ?? r.totalCalendarDays;
+        const lop = Math.max(0, Math.min(employedDays, newLop));
+        const payableDays = Math.max(0, employedDays - lop);
         const proRataFactor = Math.round((payableDays / r.totalCalendarDays) * 1000) / 1000;
         return {
           ...r,
@@ -137,23 +195,107 @@ export function PayrollRunWizardModal({
       return r;
     });
     onUpdateAttendance(updated);
-    toast.success('LOP days updated. Pro-rata factor recalculated.');
   };
 
-  const handleSyncAttendance = () => {
+  const commitLop = async (record: AttendanceLopRecord) => {
+    if (!onSaveInput) return;
+    const unchanged = record.isLopOverridden
+      ? false
+      : record.lopDays === (record.lopAutoDays ?? record.lopDays);
+    if (unchanged) return;
+    const ok = await onSaveInput(record.employeeId, { lopDaysOverride: record.lopDays });
+    if (ok) toast.success(`LOP for ${record.name} saved: ${record.lopDays} day(s).`);
+  };
+
+  const resetLopToAttendance = async (record: AttendanceLopRecord) => {
+    if (!onSaveInput) return;
+    const ok = await onSaveInput(record.employeeId, { lopDaysOverride: null });
+    if (ok) toast.success(`LOP for ${record.name} reset to attendance (${record.lopAutoDays ?? 0} day(s)).`);
+  };
+
+  const handleSyncAttendance = async () => {
+    if (!onReloadInputs) return;
     setIsSyncingAttendance(true);
-    setTimeout(() => {
+    try {
+      await onReloadInputs();
+      toast.success(`Attendance, approved leave and overtime refreshed for ${run.monthName} ${run.year}.`);
+    } catch {
+      toast.error('Failed to refresh attendance for this run.');
+    } finally {
       setIsSyncingAttendance(false);
-      toast.success(`Synced live biometric attendance and leaves for ${run.monthName} ${run.year}.`);
-    }, 600);
+    }
   };
 
   const totalLopDays = attendanceRecords.reduce((sum, r) => sum + r.lopDays, 0);
+  const totalUnmarkedDays = attendanceRecords.reduce((sum, r) => sum + (r.unmarkedDays ?? 0), 0);
+  const employeesWithUnmarked = attendanceRecords.filter((r) => (r.unmarkedDays ?? 0) > 0).length;
+  const noAttendanceRecorded = attendanceRecords.length > 0 && attendanceRecords.every((r) => r.attendanceTracked === false);
+  const unmarkedPolicy = attendanceRecords[0]?.unmarkedPolicy ?? 'PAY';
 
   // ── STEP 2: CHECKLIST ISSUES ──
   const criticalIssues = checklist.filter((c) => c.severity === 'CRITICAL' && !c.isResolved);
-  const warningIssues = checklist.filter((c) => c.severity === 'WARNING' && !c.isResolved);
+  const openWarnings = checklist.filter((c) => c.severity === 'WARNING' && !c.isResolved && !c.acknowledged);
   const isChecklistReady = criticalIssues.length === 0;
+  const fixingCheck = checklist.find((c) => c.id === fixingCheckId) || null;
+
+  const isLocked = run ? run.status === 'APPROVED' || run.status === 'PAID' : false;
+
+  // Runs a lifecycle action once, refreshing the history afterwards if it is open
+  const act = async (fn?: () => Promise<unknown>) => {
+    if (!fn) return;
+    setIsActing(true);
+    try {
+      await fn();
+      if (isHistoryOpen && onLoadAudit) setAudit(await onLoadAudit());
+    } finally {
+      setIsActing(false);
+    }
+  };
+
+  const toggleHistory = async () => {
+    const next = !isHistoryOpen;
+    setIsHistoryOpen(next);
+    if (next && onLoadAudit) {
+      try {
+        setAudit(await onLoadAudit());
+      } catch {
+        toast.error('Failed to load the run history.');
+      }
+    }
+  };
+
+  const submitRevert = async () => {
+    if (revertReason.trim().length < 5) {
+      toast.error('Give a reason (at least 5 characters) for reverting.');
+      return;
+    }
+    await act(async () => {
+      const ok = await onRevertRun?.(revertReason.trim());
+      if (ok) {
+        setIsRevertOpen(false);
+        setRevertReason('');
+      }
+    });
+  };
+
+  const handleRecheck = async () => {
+    if (!onReloadChecklist) return;
+    setIsRechecking(true);
+    try {
+      await onReloadChecklist();
+      toast.success('Pre-run checks re-run against current employee data.');
+    } catch {
+      toast.error('Failed to re-run the pre-run checks.');
+    } finally {
+      setIsRechecking(false);
+    }
+  };
+
+  // Fixes happen in the employee profile / leave screens; open them in a new tab
+  // so this run stays open, then re-check.
+  const openFix = (path?: string) => {
+    if (path) window.open(path, '_blank', 'noopener');
+  };
 
   // ── STEP 3: VARIABLE INPUTS HANDLERS ──
   const handleVariableChange = (recordId: string, field: keyof VariableInputRecord, val: number) => {
@@ -169,15 +311,29 @@ export function PayrollRunWizardModal({
     onUpdateVariable(updated);
   };
 
+  const commitVariable = async (record: VariableInputRecord, field: keyof VariableInputRecord) => {
+    const inputField = VARIABLE_FIELD_TO_INPUT[field];
+    if (!onSaveInput || !inputField) return;
+    await onSaveInput(record.employeeId, { [inputField]: Number(record[field]) || 0 });
+  };
+
   const totalOt = variableRecords.reduce((sum, r) => sum + r.overtimeAmount, 0);
   const totalBonuses = variableRecords.reduce((sum, r) => sum + r.performanceBonus + r.salesIncentive, 0);
   const totalEmis = variableRecords.reduce((sum, r) => sum + r.loanEmiDeduction, 0);
 
   // ── STEP 4 & STEP 1 TWO-WAY SALARY HOLD HANDLER ──
-  const handleToggleHold = (empId: string) => {
+  const handleToggleHold = async (empId: string) => {
     const currentlyHeld = isEmpOnHold(empId);
     const nextHeld = !currentlyHeld;
     let empName = 'Employee';
+
+    if (onSaveInput) {
+      const ok = await onSaveInput(empId, {
+        isHeld: nextHeld,
+        holdReason: nextHeld ? 'Salary held pending administrative/finance review' : null,
+      });
+      if (!ok) return;
+    }
 
     // Immediate reactive local state update
     setLocalHeldIds((prev) => {
@@ -250,9 +406,12 @@ export function PayrollRunWizardModal({
       r.department.toLowerCase().includes(reviewSearch.toLowerCase())
   );
 
+  const normalizedStatus = run.status === 'UNDER_REVIEW' ? 'CALCULATED' : run.status;
+  const lifecycleIndex = LIFECYCLE_STEPS.findIndex((s) => s.key === normalizedStatus);
+
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-5xl! w-[95vw]! max-h-[92vh] flex flex-col p-0 gap-0 overflow-hidden bg-background">
+      <DialogContent className="max-w-5xl! w-[95vw]! h-[92vh] max-h-[92vh] flex flex-col p-0 gap-0 overflow-hidden bg-background">
         {/* ── MODAL HEADER WITH RUN IDENTIFIERS ── */}
         <DialogHeader className="px-6 py-4 border-b border-border/80 bg-muted/20 shrink-0">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -290,8 +449,36 @@ export function PayrollRunWizardModal({
             </div>
           </div>
 
+          {/* ── 5-PHASE RUN LIFECYCLE PIPELINE ── */}
+          <div className="grid grid-cols-5 gap-1.5 pt-3 pb-1 border-t border-border/60 mt-3">
+            {LIFECYCLE_STEPS.map((s, idx) => {
+              const isPast = idx < lifecycleIndex;
+              const isCurrent = idx === lifecycleIndex;
+              return (
+                <div
+                  key={s.key}
+                  className={`px-2 py-1.5 rounded-lg border text-left transition-all ${
+                    isCurrent
+                      ? 'border-indigo-600 bg-indigo-50/80 dark:bg-indigo-950/40 text-foreground'
+                      : isPast
+                      ? 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/30 dark:bg-emerald-950/20 text-muted-foreground'
+                      : 'border-border/60 bg-muted/20 opacity-60'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-foreground flex items-center gap-1">
+                      {isPast ? <Check className="h-3 w-3 text-emerald-600" /> : null}
+                      {s.label}
+                    </span>
+                  </div>
+                  <p className="text-[9px] text-muted-foreground leading-tight mt-0.5">{s.desc}</p>
+                </div>
+              );
+            })}
+          </div>
+
           {/* ── 4-STEP WIZARD PROGRESS BAR ── */}
-          <div className="grid grid-cols-4 gap-2 pt-3">
+          <div className="grid grid-cols-4 gap-2 pt-2">
             {WIZARD_STEPS.map((st) => {
               const Icon = st.icon;
               const isActive = currentStep === st.step;
@@ -335,11 +522,11 @@ export function PayrollRunWizardModal({
           </div>
         </DialogHeader>
 
-        {/* ── STEP CONTENT AREA ── */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-4">
+        {/* ── STEP CONTENT AREA (SINGLE MODAL SCROLLBAR) ── */}
+        <div className="flex-1 overflow-y-auto px-5 pb-5 pt-0 relative space-y-4">
           {/* ═════════ STEP 1: ATTENDANCE & LOP ═════════ */}
           {currentStep === 1 && (
-            <div className="space-y-4">
+            <div className="pt-4 space-y-4">
               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-indigo-50/50 dark:bg-indigo-950/20 p-3.5 rounded-xl border border-indigo-200/80 dark:border-indigo-900/60">
                 <div className="flex items-center gap-3">
                   <div className="p-2 rounded-xl bg-indigo-600 text-white">
@@ -372,6 +559,31 @@ export function PayrollRunWizardModal({
                 </div>
               </div>
 
+              {/* Attendance coverage: make missing attendance impossible to miss */}
+              {totalUnmarkedDays > 0 && (
+                <div
+                  className={`rounded-xl border p-3 flex items-start gap-2.5 text-xs ${
+                    unmarkedPolicy === 'LOP'
+                      ? 'border-rose-200 bg-rose-50/60 dark:bg-rose-950/20 text-rose-900 dark:text-rose-200'
+                      : 'border-amber-200 bg-amber-50/60 dark:bg-amber-950/20 text-amber-900 dark:text-amber-200'
+                  }`}
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">
+                      {noAttendanceRecorded
+                        ? `No attendance has been recorded for ${run.monthName} ${run.year}.`
+                        : `${employeesWithUnmarked} employee(s) have ${totalUnmarkedDays} working day(s) with no attendance or leave.`}
+                    </p>
+                    <p className="text-[11px] opacity-90 mt-0.5">
+                      {unmarkedPolicy === 'LOP'
+                        ? 'Company policy: unmarked working days are deducted as Loss of Pay. Mark attendance or approve leave before calculating, or override LOP per employee.'
+                        : 'Company policy: unmarked working days are paid as if present. If you track attendance, mark it in Attendance → Register (or switch the policy to LOP in Pay Cycle Policy → Payroll controls).'}
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* Search & Hold Filter Bar */}
               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                 <div className="relative w-72">
@@ -398,29 +610,33 @@ export function PayrollRunWizardModal({
                 </div>
               </div>
 
-              <div className="rounded-xl border border-border/80 overflow-hidden shadow-2xs">
-                <Table>
-                  <TableHeader className="bg-muted/40">
-                    <TableRow>
-                      <TableHead className="text-xs font-bold pl-4">Employee</TableHead>
-                      <TableHead className="text-xs font-bold">Department</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Cycle Days</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Present</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Paid Leave</TableHead>
-                      <TableHead className="text-center text-xs font-bold text-rose-600">Loss of Pay (LOP)</TableHead>
-                      <TableHead className="text-center text-xs font-bold text-indigo-600">Payable Days</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Pro-Rata %</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Status</TableHead>
-                      <TableHead className="text-center text-xs font-bold pr-4">Hold Salary</TableHead>
+              <div className="rounded-xl border border-border/80 shadow-2xs">
+                <Table containerClassName="overflow-visible">
+                  <TableHeader className="sticky top-0 z-30 bg-muted border-b border-border shadow-xs">
+                    <TableRow className="hover:bg-transparent">
+                      <TableHead className="text-xs font-bold pl-4 sticky top-0 z-30 bg-muted">Employee</TableHead>
+                      <TableHead className="text-xs font-bold sticky top-0 z-30 bg-muted">Department</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Cycle Days</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted" title="Cycle days minus weekly offs and holidays">Working Days</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Present</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Paid Leave</TableHead>
+                      <TableHead className="text-center text-xs font-bold text-amber-700 sticky top-0 z-30 bg-muted" title="Working days with no attendance record and no approved leave">Not Marked</TableHead>
+                      <TableHead className="text-center text-xs font-bold text-rose-600 sticky top-0 z-30 bg-muted">Loss of Pay (LOP)</TableHead>
+                      <TableHead className="text-center text-xs font-bold text-indigo-600 sticky top-0 z-30 bg-muted">Payable Days</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Pro-Rata %</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Status</TableHead>
+                      <TableHead className="text-center text-xs font-bold pr-4 sticky top-0 z-30 bg-muted">Hold Salary</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {filteredAttendanceRecords.length === 0 ? (
                       <TableRow>
-                        <TableCell colSpan={10} className="text-center py-8 text-muted-foreground text-xs">
+                        <TableCell colSpan={12} className="text-center py-8 text-muted-foreground text-xs">
                           {attendanceSearch
                             ? `No employee records match "${attendanceSearch}".`
-                            : 'No attendance records loaded for this cycle. Click "Sync Biometrics" to fetch punch logs.'}
+                            : run.runType !== 'REGULAR'
+                              ? 'Attendance and LOP do not apply to off-cycle or Full & Final runs. Go to Variable Inputs (off-cycle) or Calculate (F&F).'
+                              : 'No attendance records loaded for this cycle. Click "Sync Biometrics" to fetch punch logs.'}
                         </TableCell>
                       </TableRow>
                     ) : (
@@ -441,22 +657,47 @@ export function PayrollRunWizardModal({
                             </TableCell>
                             <TableCell className="text-xs text-muted-foreground py-2.5">{r.department}</TableCell>
                             <TableCell className="text-center text-xs font-mono py-2.5">{r.totalCalendarDays}</TableCell>
+                            <TableCell className="text-center text-xs font-mono py-2.5" title={`${r.weeklyOffs} weekly off(s), ${r.holidays} holiday(s)`}>
+                              {r.workingDays ?? '-'}
+                            </TableCell>
                             <TableCell className="text-center text-xs font-mono py-2.5 text-emerald-600 font-semibold">
                               {r.presentDays}
                             </TableCell>
                             <TableCell className="text-center text-xs font-mono py-2.5 text-blue-600">
-                              {r.paidLeaveDays}
+                              {r.paidLeaves}
+                            </TableCell>
+                            <TableCell
+                              className={`text-center text-xs font-mono py-2.5 ${(r.unmarkedDays ?? 0) > 0 ? 'text-amber-700 font-bold' : 'text-muted-foreground'}`}
+                              title={(r.unmarkedDays ?? 0) > 0 ? (r.unmarkedPolicy === 'LOP' ? 'Counted as LOP' : 'Paid as present') : 'All working days accounted for'}
+                            >
+                              {r.unmarkedDays ?? 0}
                             </TableCell>
                             <TableCell className="text-center py-2.5">
-                              <div className="flex items-center justify-center">
+                              <div className="flex flex-col items-center justify-center gap-0.5">
                                 <Input
                                   type="number"
                                   min={0}
-                                  max={r.totalCalendarDays}
+                                  step={0.5}
+                                  max={r.employedDays ?? r.totalCalendarDays}
                                   value={r.lopDays}
                                   onChange={(e) => handleLopChange(r.id, Number(e.target.value))}
+                                  onBlur={() => commitLop(r)}
                                   className="w-14 h-7 text-xs font-mono text-center font-bold bg-background text-rose-600 border-rose-200 focus-visible:ring-rose-400"
                                 />
+                                {r.isLopOverridden ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => resetLopToAttendance(r)}
+                                    className="text-[9px] text-indigo-600 hover:underline cursor-pointer"
+                                    title={`Attendance shows ${r.lopAutoDays ?? 0} LOP day(s)`}
+                                  >
+                                    Manual · reset
+                                  </button>
+                                ) : (r.notEmployedDays ?? 0) > 0 ? (
+                                  <span className="text-[9px] text-muted-foreground" title="Days before joining or after last working day are not paid">
+                                    +{r.notEmployedDays} not employed
+                                  </span>
+                                ) : null}
                               </div>
                             </TableCell>
                             <TableCell className="text-center text-xs font-mono font-bold text-indigo-600 py-2.5">
@@ -521,7 +762,7 @@ export function PayrollRunWizardModal({
 
           {/* ═════════ STEP 2: PRE-RUN CHECKLIST ═════════ */}
           {currentStep === 2 && (
-            <div className="space-y-4">
+            <div className="pt-4 space-y-4">
               <div
                 className={`p-4 rounded-xl border flex items-center justify-between gap-3 ${
                   isChecklistReady
@@ -539,40 +780,55 @@ export function PayrollRunWizardModal({
                   </div>
                   <div>
                     <h4 className="text-xs font-bold">
-                      {isChecklistReady
-                        ? 'All Pre-Run Diagnostics Passed'
-                        : `${criticalIssues.length} Critical Issue(s) Require Attention`}
+                      {!isChecklistReady
+                        ? `${criticalIssues.length} critical issue(s) block calculation`
+                        : openWarnings.length > 0
+                          ? `No blocking issues • ${openWarnings.length} warning(s) to review`
+                          : 'All pre-run checks passed'}
                     </h4>
                     <p className="text-[11px] opacity-90">
-                      {isChecklistReady
-                        ? 'Master salary structures, bank records, and statutory details are validated for calculation.'
-                        : 'Resolve missing salary templates or invalid bank accounts before triggering computation.'}
+                      {!isChecklistReady
+                        ? 'Fix the affected employees, then Re-check. Critical issues cannot be skipped.'
+                        : 'Fix warnings where you can, or accept them to proceed. Use Re-check after making changes.'}
                     </p>
                   </div>
                 </div>
 
-                {onGoToStructure && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={onGoToStructure}
-                    className="h-7 text-xs font-semibold shrink-0 bg-background"
-                  >
-                    Open Salary Structures
-                  </Button>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {onReloadChecklist && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={handleRecheck}
+                      disabled={isRechecking}
+                      className="h-7 text-xs font-semibold bg-background gap-1"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${isRechecking ? 'animate-spin' : ''}`} /> Re-check
+                    </Button>
+                  )}
+                  {onGoToStructure && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={onGoToStructure}
+                      className="h-7 text-xs font-semibold bg-background"
+                    >
+                      Open Salary Structures
+                    </Button>
+                  )}
+                </div>
               </div>
 
-              <div className="rounded-xl border border-border/80 overflow-hidden shadow-2xs">
-                <Table>
-                  <TableHeader className="bg-muted/40">
-                    <TableRow>
-                      <TableHead className="text-xs font-bold pl-4">Severity</TableHead>
-                      <TableHead className="text-xs font-bold">Category</TableHead>
-                      <TableHead className="text-xs font-bold">Diagnostic Item</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Affected</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Status</TableHead>
-                      <TableHead className="text-right text-xs font-bold pr-4">Action</TableHead>
+              <div className="rounded-xl border border-border/80 shadow-2xs">
+                <Table containerClassName="overflow-visible">
+                  <TableHeader className="sticky top-0 z-30 bg-muted border-b border-border shadow-xs">
+                    <TableRow className="hover:bg-transparent">
+                      <TableHead className="text-xs font-bold pl-4 sticky top-0 z-30 bg-muted">Severity</TableHead>
+                      <TableHead className="text-xs font-bold sticky top-0 z-30 bg-muted">Category</TableHead>
+                      <TableHead className="text-xs font-bold sticky top-0 z-30 bg-muted">Diagnostic Item</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Affected</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Status</TableHead>
+                      <TableHead className="text-right text-xs font-bold pr-4 sticky top-0 z-30 bg-muted">Action</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -590,7 +846,7 @@ export function PayrollRunWizardModal({
                           {item.category}
                         </TableCell>
                         <TableCell className="py-3">
-                          <span className="font-semibold text-xs text-foreground block">{item.name}</span>
+                          <span className="font-semibold text-xs text-foreground block">{item.title}</span>
                           <span className="text-[11px] text-muted-foreground leading-tight block">
                             {item.description}
                           </span>
@@ -603,9 +859,13 @@ export function PayrollRunWizardModal({
                             <Badge variant="outline" className="text-[10px] text-emerald-600 border-emerald-300 bg-emerald-50">
                               Resolved
                             </Badge>
+                          ) : item.acknowledged ? (
+                            <Badge variant="outline" className="text-[10px] text-sky-700 border-sky-300 bg-sky-50" title="Accepted to proceed; the data is still not fixed">
+                              Accepted
+                            </Badge>
                           ) : (
-                            <Badge variant="outline" className="text-[10px] text-amber-600 border-amber-300 bg-amber-50">
-                              Action Needed
+                            <Badge variant="outline" className={`text-[10px] ${item.severity === 'CRITICAL' ? 'text-rose-600 border-rose-300 bg-rose-50' : 'text-amber-600 border-amber-300 bg-amber-50'}`}>
+                              {item.severity === 'CRITICAL' ? 'Blocking' : 'Action Needed'}
                             </Badge>
                           )}
                         </TableCell>
@@ -614,13 +874,10 @@ export function PayrollRunWizardModal({
                             <Button
                               size="sm"
                               variant="outline"
-                              onClick={() => {
-                                onResolveCheck(item.id);
-                                toast.success(`Resolved diagnostic: ${item.name}`);
-                              }}
+                              onClick={() => setFixingCheckId(item.id)}
                               className="h-6 text-[11px] px-2 font-semibold text-indigo-600 border-indigo-200 hover:bg-indigo-50"
                             >
-                              Resolve
+                              {item.acknowledged ? 'View' : 'Resolve'}
                             </Button>
                           ) : (
                             <span className="text-xs text-emerald-600 font-medium">✓ Done</span>
@@ -634,9 +891,82 @@ export function PayrollRunWizardModal({
             </div>
           )}
 
+          {/* Fix dialog: who is affected and where to fix it */}
+          <Dialog open={!!fixingCheck} onOpenChange={(open) => !open && setFixingCheckId(null)}>
+            <DialogContent className="max-w-2xl">
+              <DialogHeader>
+                <DialogTitle className="text-sm flex items-center gap-2">
+                  <Badge variant={fixingCheck?.severity === 'CRITICAL' ? 'destructive' : 'secondary'} className="text-[10px]">
+                    {fixingCheck?.severity}
+                  </Badge>
+                  {fixingCheck?.title}
+                </DialogTitle>
+                <DialogDescription className="text-xs">
+                  {fixingCheck?.description} Open each record in a new tab, correct it, then Re-check.
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="max-h-80 overflow-y-auto rounded-md border divide-y">
+                {fixingCheck?.affectedEmployees.length === 0 ? (
+                  <p className="p-4 text-xs text-muted-foreground">Nothing left to fix. Re-check to confirm.</p>
+                ) : (
+                  fixingCheck?.affectedEmployees.map((emp) => (
+                    <div key={emp.id} className="flex items-center justify-between gap-3 px-3 py-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-foreground">
+                          {emp.name} <span className="font-mono text-[10px] text-muted-foreground">{emp.code}</span>
+                        </p>
+                        <p className="text-[11px] text-muted-foreground">{emp.detail}</p>
+                      </div>
+                      {emp.fixPath && (
+                        <Button size="sm" variant="outline" className="h-7 text-[11px] shrink-0" onClick={() => openFix(emp.fixPath)}>
+                          {fixingCheck?.fixLabel || 'Fix'} ↗
+                        </Button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {fixingCheck?.severity === 'CRITICAL' ? (
+                <p className="text-[11px] text-rose-700">
+                  Critical issues cannot be skipped: payroll will not calculate until these records are corrected.
+                </p>
+              ) : (
+                <p className="text-[11px] text-muted-foreground">
+                  If you proceed without fixing, {fixingCheck?.affectedCount} employee(s) stay affected
+                  {fixingCheck?.category === 'BANK' ? ' and are left out of the bank transfer file' : ''}
+                  {fixingCheck?.category === 'PAN' ? ' and TDS is deducted at 20% where tax is due' : ''}
+                  {fixingCheck?.category === 'SALARY' ? ' and get no payslip this month' : ''}.
+                </p>
+              )}
+
+              <DialogFooter className="gap-2">
+                {onReloadChecklist && (
+                  <Button variant="outline" size="sm" className="text-xs gap-1" onClick={handleRecheck} disabled={isRechecking}>
+                    <RefreshCw className={`h-3 w-3 ${isRechecking ? 'animate-spin' : ''}`} /> Re-check
+                  </Button>
+                )}
+                {fixingCheck && fixingCheck.severity !== 'CRITICAL' && !fixingCheck.acknowledged && (
+                  <Button
+                    size="sm"
+                    className="text-xs bg-amber-600 hover:bg-amber-700 text-white"
+                    onClick={() => {
+                      onAcknowledgeCheck(fixingCheck.id);
+                      toast.warning(`Proceeding with "${fixingCheck.title}" unresolved for ${fixingCheck.affectedCount} employee(s).`);
+                      setFixingCheckId(null);
+                    }}
+                  >
+                    Proceed without fixing
+                  </Button>
+                )}
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+
           {/* ═════════ STEP 3: VARIABLE PAY & CLAIMS ═════════ */}
           {currentStep === 3 && (
-            <div className="space-y-4">
+            <div className="pt-4 space-y-4">
               <div className="grid grid-cols-3 gap-3">
                 <Card className="border-border/80 shadow-2xs">
                   <CardContent className="p-3">
@@ -687,17 +1017,17 @@ export function PayrollRunWizardModal({
                 </span>
               </div>
 
-              <div className="rounded-xl border border-border/80 overflow-hidden shadow-2xs">
-                <Table>
-                  <TableHeader className="bg-muted/40">
-                    <TableRow>
-                      <TableHead className="text-xs font-bold pl-4">Employee</TableHead>
-                      <TableHead className="text-xs font-bold">Department</TableHead>
-                      <TableHead className="text-center text-xs font-bold">OT Amount (₹)</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Bonus (₹)</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Sales Incentive (₹)</TableHead>
-                      <TableHead className="text-center text-xs font-bold text-rose-600">Loan EMI (₹)</TableHead>
-                      <TableHead className="text-center text-xs font-bold pr-4">Reimbursements (₹)</TableHead>
+              <div className="rounded-xl border border-border/80 shadow-2xs">
+                <Table containerClassName="overflow-visible">
+                  <TableHeader className="sticky top-0 z-30 bg-muted border-b border-border shadow-xs">
+                    <TableRow className="hover:bg-transparent">
+                      <TableHead className="text-xs font-bold pl-4 sticky top-0 z-30 bg-muted">Employee</TableHead>
+                      <TableHead className="text-xs font-bold sticky top-0 z-30 bg-muted">Department</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">OT Amount (₹)</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Bonus (₹)</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Sales Incentive (₹)</TableHead>
+                      <TableHead className="text-center text-xs font-bold text-rose-600 sticky top-0 z-30 bg-muted">Loan EMI (₹)</TableHead>
+                      <TableHead className="text-center text-xs font-bold pr-4 sticky top-0 z-30 bg-muted">Reimbursements (₹)</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -721,6 +1051,7 @@ export function PayrollRunWizardModal({
                               min={0}
                               value={r.overtimeAmount}
                               onChange={(e) => handleVariableChange(r.id, 'overtimeAmount', Number(e.target.value))}
+                              onBlur={() => commitVariable(r, 'overtimeAmount')}
                               className="w-20 h-7 text-xs font-mono text-center mx-auto bg-background"
                             />
                           </TableCell>
@@ -730,6 +1061,7 @@ export function PayrollRunWizardModal({
                               min={0}
                               value={r.performanceBonus}
                               onChange={(e) => handleVariableChange(r.id, 'performanceBonus', Number(e.target.value))}
+                              onBlur={() => commitVariable(r, 'performanceBonus')}
                               className="w-20 h-7 text-xs font-mono text-center mx-auto bg-background"
                             />
                           </TableCell>
@@ -739,6 +1071,7 @@ export function PayrollRunWizardModal({
                               min={0}
                               value={r.salesIncentive}
                               onChange={(e) => handleVariableChange(r.id, 'salesIncentive', Number(e.target.value))}
+                              onBlur={() => commitVariable(r, 'salesIncentive')}
                               className="w-20 h-7 text-xs font-mono text-center mx-auto bg-background"
                             />
                           </TableCell>
@@ -748,17 +1081,24 @@ export function PayrollRunWizardModal({
                               min={0}
                               value={r.loanEmiDeduction}
                               onChange={(e) => handleVariableChange(r.id, 'loanEmiDeduction', Number(e.target.value))}
+                              onBlur={() => commitVariable(r, 'loanEmiDeduction')}
                               className="w-20 h-7 text-xs font-mono text-center mx-auto text-rose-600 bg-background"
                             />
                           </TableCell>
-                          <TableCell className="text-center py-2.5 pr-4">
-                            <Input
-                              type="number"
-                              min={0}
-                              value={r.reimbursementPayout}
-                              onChange={(e) => handleVariableChange(r.id, 'reimbursementPayout', Number(e.target.value))}
-                              className="w-20 h-7 text-xs font-mono text-center mx-auto text-emerald-600 bg-background"
-                            />
+                          <TableCell
+                            className="text-center py-2.5 pr-4 text-xs font-mono font-semibold text-emerald-600"
+                            title={
+                              r.reimbursementClaims && r.reimbursementClaims.length > 0
+                                ? r.reimbursementClaims.map((c) => `${c.claimCode}: ${c.title} (₹${c.amount.toLocaleString('en-IN')})`).join(', ')
+                                : 'No approved expense claims pending payout'
+                            }
+                          >
+                            {r.reimbursementPayout > 0 ? `+₹${r.reimbursementPayout.toLocaleString('en-IN')}` : '₹0'}
+                            {r.reimbursementClaims && r.reimbursementClaims.length > 0 && (
+                              <span className="block text-[9px] text-muted-foreground font-normal">
+                                {r.reimbursementClaims.length} approved claim(s)
+                              </span>
+                            )}
                           </TableCell>
                         </TableRow>
                       ))
@@ -771,7 +1111,7 @@ export function PayrollRunWizardModal({
 
           {/* ═════════ STEP 4: CALCULATE & REVIEW ═════════ */}
           {currentStep === 4 && (
-            <div className="space-y-4">
+            <div className="pt-4 space-y-4">
               {/* Financial KPI Banner */}
               <div className="grid grid-cols-3 gap-3">
                 <Card className="border-border/80 shadow-2xs">
@@ -835,56 +1175,166 @@ export function PayrollRunWizardModal({
                   />
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    disabled={isCalculating}
-                    onClick={onExecuteCalculation}
-                    className="h-8 text-xs font-semibold gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer shadow-xs"
-                  >
-                    {isCalculating ? (
-                      <>
-                        <RefreshCw className="h-3.5 w-3.5 animate-spin" /> Calculating Wages...
-                      </>
-                    ) : (
-                      <>
-                        <Play className="h-3.5 w-3.5 fill-current" />
-                        {run.status === 'DRAFT' ? 'Confirm & Calculate Salary' : 'Recalculate Salary'}
-                      </>
-                    )}
-                  </Button>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {!isLocked && (
+                    <Button
+                      size="sm"
+                      disabled={isCalculating || isActing}
+                      onClick={onExecuteCalculation}
+                      className="h-8 text-xs font-semibold gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer shadow-xs"
+                    >
+                      {isCalculating ? (
+                        <>
+                          <RefreshCw className="h-3.5 w-3.5 animate-spin" /> Calculating Wages...
+                        </>
+                      ) : (
+                        <>
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                          {run.status === 'DRAFT' ? 'Confirm & Calculate Salary' : 'Recalculate Salary'}
+                        </>
+                      )}
+                    </Button>
+                  )}
 
                   {run.status === 'CALCULATED' && onApproveRun && (
                     <Button
                       size="sm"
-                      onClick={onApproveRun}
+                      disabled={isActing}
+                      onClick={() => act(onApproveRun)}
+                      title="A different person from the one who calculated the run must approve it"
                       className="h-8 text-xs font-semibold gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
                     >
                       <Check className="h-3.5 w-3.5" /> Approve Payroll
                     </Button>
                   )}
+
+                  {isLocked && !run.payslipsPublishedAt && onPublishRun && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={isActing}
+                      onClick={() => act(onPublishRun)}
+                      className="h-8 text-xs font-semibold gap-1.5 border-indigo-300 text-indigo-700"
+                    >
+                      <Send className="h-3.5 w-3.5" /> Publish Payslips
+                    </Button>
+                  )}
+
+                  {run.status === 'APPROVED' && onMarkPaid && (
+                    <Button
+                      size="sm"
+                      disabled={isActing}
+                      onClick={() => act(onMarkPaid)}
+                      className="h-8 text-xs font-semibold gap-1.5 bg-emerald-700 hover:bg-emerald-800 text-white"
+                    >
+                      <Banknote className="h-3.5 w-3.5" /> Mark as Paid
+                    </Button>
+                  )}
+
+                  {(run.status === 'CALCULATED' || run.status === 'APPROVED') && onRevertRun && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={isActing}
+                      onClick={() => setIsRevertOpen(true)}
+                      className="h-8 text-xs font-semibold gap-1.5 text-rose-700 border-rose-200 hover:bg-rose-50"
+                    >
+                      <Undo2 className="h-3.5 w-3.5" /> Revert
+                    </Button>
+                  )}
+
+                  {onLoadAudit && (
+                    <Button size="sm" variant="ghost" onClick={toggleHistory} className="h-8 text-xs gap-1.5">
+                      <History className="h-3.5 w-3.5" /> {isHistoryOpen ? 'Hide history' : 'History'}
+                    </Button>
+                  )}
                 </div>
               </div>
 
+              {/* Who did what: maker-checker and publication */}
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+                {run.calculatedBy && <span>Calculated by <strong className="text-foreground">{run.calculatedBy}</strong></span>}
+                {run.approvedBy && <span>Approved by <strong className="text-foreground">{run.approvedBy}</strong></span>}
+                {run.paidBy && <span>Marked paid by <strong className="text-foreground">{run.paidBy}</strong></span>}
+                <span>
+                  Payslips:{' '}
+                  {run.payslipsPublishedAt ? (
+                    <strong className="text-emerald-700">published {formatPrettyDate(run.payslipsPublishedAt)}</strong>
+                  ) : (
+                    <strong className="text-amber-700">not visible to employees yet</strong>
+                  )}
+                </span>
+                {varianceComparedWith && <span>Compared with <strong className="text-foreground">{varianceComparedWith}</strong></span>}
+              </div>
+
+              {/* Revert with a mandatory reason */}
+              {isRevertOpen && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50/50 dark:bg-rose-950/20 p-3 space-y-2">
+                  <p className="text-xs font-semibold text-rose-800 dark:text-rose-300">
+                    Revert to {run.status === 'APPROVED' ? 'CALCULATED' : 'DRAFT'}: the approval and publication are cleared and the reason is kept in the run history.
+                  </p>
+                  <Textarea
+                    value={revertReason}
+                    onChange={(e) => setRevertReason(e.target.value)}
+                    placeholder="Why is this run being reverted?"
+                    className="text-xs min-h-[60px] bg-background"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setIsRevertOpen(false)}>
+                      Cancel
+                    </Button>
+                    <Button size="sm" className="h-7 text-xs bg-rose-600 hover:bg-rose-700 text-white" disabled={isActing} onClick={submitRevert}>
+                      Confirm revert
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {/* Run history (audit trail) */}
+              {isHistoryOpen && (
+                <div className="rounded-xl border border-border/80 bg-muted/20 p-3 max-h-56 overflow-y-auto">
+                  {!audit ? (
+                    <p className="text-xs text-muted-foreground">Loading history…</p>
+                  ) : audit.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">No history recorded for this run.</p>
+                  ) : (
+                    <ul className="space-y-1.5">
+                      {audit.map((a) => (
+                        <li key={a.id} className="text-[11px] leading-snug">
+                          <span className="font-mono text-muted-foreground">{new Date(a.createdAt).toLocaleString('en-IN')}</span>{' '}
+                          <strong>{a.action.replace(/_/g, ' ').toLowerCase()}</strong>
+                          {a.fromStatus && a.toStatus && a.fromStatus !== a.toStatus && ` ${a.fromStatus} → ${a.toStatus}`}
+                          {a.actor && <span className="text-muted-foreground"> by {a.actor}</span>}
+                          {a.reason && <span className="block pl-4 text-rose-700">Reason: {a.reason}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
               {/* Employee Wages Review Table */}
-              <div className="rounded-xl border border-border/80 overflow-hidden shadow-2xs">
-                <Table>
-                  <TableHeader className="bg-muted/40">
-                    <TableRow>
-                      <TableHead className="text-xs font-bold pl-4">Employee</TableHead>
-                      <TableHead className="text-xs font-bold">Department</TableHead>
-                      <TableHead className="text-center text-xs font-bold">Paid Days</TableHead>
-                      <TableHead className="text-right text-xs font-bold">Basic</TableHead>
-                      <TableHead className="text-right text-xs font-bold">Gross</TableHead>
-                      <TableHead className="text-right text-xs font-bold text-rose-600">Deductions</TableHead>
-                      <TableHead className="text-right text-xs font-bold text-emerald-600">Net Pay</TableHead>
-                      <TableHead className="text-center text-xs font-bold pr-4">Hold Salary</TableHead>
+              <div className="rounded-xl border border-border/80 shadow-2xs">
+                <Table containerClassName="overflow-visible">
+                  <TableHeader className="sticky top-0 z-30 bg-muted border-b border-border shadow-xs">
+                    <TableRow className="hover:bg-transparent">
+                      <TableHead className="text-xs font-bold pl-4 sticky top-0 z-30 bg-muted">Employee</TableHead>
+                      <TableHead className="text-xs font-bold sticky top-0 z-30 bg-muted">Department</TableHead>
+                      <TableHead className="text-center text-xs font-bold sticky top-0 z-30 bg-muted">Paid Days</TableHead>
+                      <TableHead className="text-right text-xs font-bold sticky top-0 z-30 bg-muted">Basic</TableHead>
+                      <TableHead className="text-right text-xs font-bold sticky top-0 z-30 bg-muted">Gross</TableHead>
+                      <TableHead className="text-right text-xs font-bold text-rose-600 sticky top-0 z-30 bg-muted">Deductions</TableHead>
+                      <TableHead className="text-right text-xs font-bold text-emerald-600 sticky top-0 z-30 bg-muted">Net Pay</TableHead>
+                      <TableHead className="text-right text-xs font-bold sticky top-0 z-30 bg-muted">
+                        {varianceComparedWith ? `vs ${varianceComparedWith}` : 'vs Last Month'}
+                      </TableHead>
+                      <TableHead className="text-center text-xs font-bold pr-4 sticky top-0 z-30 bg-muted">Hold Salary</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {filteredReviewRecords.length === 0 ? (
                       <TableRow>
-                        <TableCell colSpan={8} className="text-center py-8 text-muted-foreground text-xs">
+                        <TableCell colSpan={9} className="text-center py-8 text-muted-foreground text-xs">
                           {run.status === 'DRAFT'
                             ? 'Run is in DRAFT mode (₹0 wages). Click "Confirm & Calculate Salary" above to calculate employee wages.'
                             : 'No employee review records match your query.'}
@@ -920,11 +1370,27 @@ export function PayrollRunWizardModal({
                                 <span>₹{(r.netPay ?? 0).toLocaleString('en-IN')}</span>
                               </div>
                             </TableCell>
+                            <TableCell className="text-right text-[11px] font-mono py-2.5" title={r.exceptionReason}>
+                              {(r.varianceFlags ?? []).includes('NEW_IN_PAYROLL') ? (
+                                <Badge variant="outline" className="text-[9px] bg-sky-50 text-sky-700 border-sky-300">NEW</Badge>
+                              ) : !varianceComparedWith ? (
+                                <span className="text-muted-foreground">—</span>
+                              ) : (
+                                <span className={(r.varianceFlags ?? []).includes('VARIANCE') ? 'font-bold text-amber-700' : 'text-muted-foreground'}>
+                                  {r.variancePercentage > 0 ? '+' : ''}{r.variancePercentage}%
+                                </span>
+                              )}
+                            </TableCell>
                             <TableCell className="text-center py-2.5 pr-4">
                               <Button
                                 size="sm"
                                 variant={isHeld ? 'default' : 'outline'}
-                                onClick={() => handleToggleHold(r.employeeId)}
+                                disabled={isLocked && (!isHeld || !onReleaseHold)}
+                                onClick={() =>
+                                  isLocked
+                                    ? onReleaseHold && act(() => onReleaseHold(r.id))
+                                    : handleToggleHold(r.employeeId)
+                                }
                                 className={`h-6 text-[10px] px-2 font-semibold cursor-pointer ${
                                   isHeld
                                     ? 'bg-amber-600 hover:bg-amber-700 text-white'
@@ -981,7 +1447,7 @@ export function PayrollRunWizardModal({
               >
                 Next Step <ArrowRight className="h-3.5 w-3.5" />
               </Button>
-            ) : (
+            ) : isLocked ? null : (
               <Button
                 type="button"
                 size="sm"

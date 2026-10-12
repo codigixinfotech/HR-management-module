@@ -1000,15 +1000,27 @@ export interface EmployeeSalaryComponent {
   salaryComponent?: { id: string; code: string; name: string; type: SalaryComponentType; isStatutory: boolean };
 }
 
+export type PayrollRunType = 'REGULAR' | 'OFF_CYCLE' | 'FNF';
+
 export interface PayrollRun {
   id: string;
   companyId: string;
   month: number;
   year: number;
+  runType?: PayrollRunType;
+  sequence?: number;
+  title?: string | null;
   status: PayrollRunStatus;
   processedAt?: string | null;
+  calculatedBy?: string | null;
   approvedAt?: string | null;
+  approvedBy?: string | null;
   paidAt?: string | null;
+  paidBy?: string | null;
+  payslipsPublishedAt?: string | null;
+  payslipsPublishedBy?: string | null;
+  /** Returned by process(): non-blocking notes such as later months already final */
+  warnings?: string[];
   _count?: { payslips: number };
 }
 
@@ -1016,9 +1028,11 @@ export interface PayslipComponent {
   id: string;
   payslipId: string;
   salaryComponentId?: string | null;
+  code?: string | null;
   name: string;
   type: SalaryComponentType;
   amount: number;
+  sourceRef?: string | null;
 }
 
 export interface Payslip {
@@ -1031,6 +1045,23 @@ export interface Payslip {
   professionalTax: number;
   otherDeductions: number;
   netPay: number;
+  totalDays?: number;
+  paidDays?: number;
+  lopDays?: number;
+  reimbursements?: number;
+  tds?: number;
+  taxRegime?: 'NEW' | 'OLD' | null;
+  employerEpf?: number;
+  employerEps?: number;
+  employerEdli?: number;
+  employerPfAdmin?: number;
+  employerEsi?: number;
+  employerLwf?: number;
+  pfWage?: number;
+  esiWage?: number;
+  holdReleasedAt?: string | null;
+  isHeld?: boolean;
+  holdReason?: string | null;
   createdAt: string;
   employee?: {
     id: string;
@@ -1068,8 +1099,23 @@ export interface Payslip {
     processedAt?: string | null;
     approvedAt?: string | null;
     paidAt?: string | null;
+    payslipsPublishedAt?: string | null;
+    runType?: PayrollRunType;
+    title?: string | null;
   } | null;
   components?: PayslipComponent[];
+  /** Financial-year-to-date totals (single-payslip endpoint only) */
+  ytd?: {
+    financialYear: string;
+    payslips: number;
+    gross: number;
+    reimbursements: number;
+    pf: number;
+    esic: number;
+    professionalTax: number;
+    tds: number;
+    netPay: number;
+  };
 }
 
 export type ComplianceFrequency = 'MONTHLY' | 'QUARTERLY' | 'HALF_YEARLY' | 'ANNUALLY' | 'ONE_TIME';

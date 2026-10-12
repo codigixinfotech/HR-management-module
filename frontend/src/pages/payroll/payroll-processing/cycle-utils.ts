@@ -1,29 +1,31 @@
 import type { SalaryCycleConfig } from './types';
+import { payrollSettingsApi } from '@/api/payroll';
+import {
+  getPayrollSettingsCompanyId,
+  getPayrollSettingsSnapshot,
+  hydratePayrollSettings,
+} from '../payroll-settings-store';
 
+/** Calendar month, paid on the last day: matches the server default. */
 export const DEFAULT_COMPANY_CYCLE_CONFIG: SalaryCycleConfig = {
-  startDay: 26,
-  startMonthOffset: 'PREVIOUS_MONTH',
-  endDay: 25,
-  payDay: 0, // 0 denotes 'Last Day of Month'
+  startDay: 1,
+  startMonthOffset: 'SAME_MONTH',
+  endDay: 0, // 0 denotes 'Last Day of Month'
+  payDay: 0,
   payMonthOffset: 'SAME_MONTH',
 };
 
+/** The company's salary cycle as stored on the server (defaults until loaded). */
 export function getCompanyCycleConfig(): SalaryCycleConfig {
-  try {
-    const saved = localStorage.getItem('ehcm_company_salary_cycle_v2');
-    if (saved) return JSON.parse(saved);
-  } catch (e) {
-    // fallback
-  }
-  return DEFAULT_COMPANY_CYCLE_CONFIG;
+  return getPayrollSettingsSnapshot()?.salaryCycle ?? DEFAULT_COMPANY_CYCLE_CONFIG;
 }
 
-export function saveCompanyCycleConfig(config: SalaryCycleConfig) {
-  try {
-    localStorage.setItem('ehcm_company_salary_cycle_v2', JSON.stringify(config));
-  } catch (e) {
-    // ignore
-  }
+/** Saves the salary cycle on the server; the payroll engine uses the same setting. */
+export async function saveCompanyCycleConfig(config: SalaryCycleConfig) {
+  const companyId = getPayrollSettingsCompanyId();
+  const doc = await payrollSettingsApi.update(companyId, { salaryCycle: config });
+  hydratePayrollSettings(companyId, doc);
+  return doc.salaryCycle;
 }
 
 export function getDayOrdinal(day: number): string {

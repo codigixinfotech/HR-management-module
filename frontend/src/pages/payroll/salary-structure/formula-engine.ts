@@ -2,6 +2,8 @@
 // EHCM Payroll Module - Formula Engine & Salary Calculator
 // ============================================================================
 
+import { getPayrollSettingsSnapshot } from '../payroll-settings-store';
+
 export interface ComponentCalculationContext {
   ctc: number;
   basic?: number;
@@ -39,8 +41,11 @@ export function evaluateFormula(formula: string, context: ComponentCalculationCo
       .replace(/\bFLOOR\s*\(/gi, 'Math.floor(')
       .replace(/\bCEIL\s*\(/gi, 'Math.ceil(');
 
-    // Security check: only allow numbers, math operators, parens, Math methods, and spaces
-    if (/[^0-9+\-*/().,Mathminmaxroundfloorceil\s]/.test(sanitized)) {
+    // Security check: once the whitelisted Math calls are removed, only numbers,
+    // operators, parens, commas and spaces may remain. Anything else (unresolved
+    // variables, globals like fetch/alert) is rejected before evaluation.
+    const withoutMathCalls = sanitized.replace(/Math\.(min|max|round|floor|ceil)\(/g, '(');
+    if (/[^0-9+\-*/().,\s]/.test(withoutMathCalls)) {
       return { result: 0, error: 'Formula contains unsupported characters or unresolved variables' };
     }
 
@@ -195,28 +200,24 @@ export function calculateSalaryBreakdown({
       monthly = Math.round((baseVal * (item.calculationValue || 0)) / 100);
     } else if (item.calculationType === 'FORMULA' && item.formula) {
       const evalRes = evaluateFormula(item.formula, context);
-      monthly = Math.round(evalRes.result);
-      monthly = Number(item.calculationValue ?? item.monthlyAmount ?? 0);
+      monthly = evalRes.error
+        ? Number(item.calculationValue ?? item.monthlyAmount ?? 0)
+        : Math.round(evalRes.result);
     } else if (item.componentCode === 'PF_EE' || item.componentCode === 'PF') {
       // Dynamic statutory settings or defaults
       let pfCeiling = 15000;
       let pfEeRate = 0.12;
       let isPfActive = true;
       let restrictCeiling = restrictPfToCeiling;
-      try {
-        const savedStat = localStorage.getItem('company_statutory_settings');
-        if (savedStat) {
-          const parsed = JSON.parse(savedStat);
-          if (parsed?.pf) {
-            pfCeiling = Number(parsed.pf.wageCeiling) || 15000;
-            pfEeRate = (Number(parsed.pf.employeeRate) || 12) / 100;
-            isPfActive = parsed.pf.enabled !== false;
-            if (parsed.pf.restrictToWageCeiling !== undefined) {
-              restrictCeiling = Boolean(parsed.pf.restrictToWageCeiling);
-            }
-          }
+      const pfSettings = getPayrollSettingsSnapshot()?.statutory?.pf;
+      if (pfSettings) {
+        pfCeiling = Number(pfSettings.wageCeiling) || 15000;
+        pfEeRate = (Number(pfSettings.employeeRate) || 12) / 100;
+        isPfActive = pfSettings.enabled !== false;
+        if (pfSettings.restrictToWageCeiling !== undefined) {
+          restrictCeiling = Boolean(pfSettings.restrictToWageCeiling);
         }
-      } catch {}
+      }
 
       if (!isPfActive) {
         monthly = 0;
@@ -231,22 +232,17 @@ export function calculateSalaryBreakdown({
       let pfErRate = 0.12;
       let isPfActive = true;
       let restrictCeiling = restrictPfToCeiling;
-      try {
-        const savedStat = localStorage.getItem('company_statutory_settings');
-        if (savedStat) {
-          const parsed = JSON.parse(savedStat);
-          if (parsed?.pf) {
-            pfCeiling = Number(parsed.pf.wageCeiling) || 15000;
-            const epf = Number(parsed.pf.employerEpfRate) || 3.67;
-            const eps = Number(parsed.pf.employerEpsRate) || 8.33;
-            pfErRate = (epf + eps) / 100;
-            isPfActive = parsed.pf.enabled !== false;
-            if (parsed.pf.restrictToWageCeiling !== undefined) {
-              restrictCeiling = Boolean(parsed.pf.restrictToWageCeiling);
-            }
-          }
+      const pfSettings = getPayrollSettingsSnapshot()?.statutory?.pf;
+      if (pfSettings) {
+        pfCeiling = Number(pfSettings.wageCeiling) || 15000;
+        const epf = Number(pfSettings.employerEpfRate) || 3.67;
+        const eps = Number(pfSettings.employerEpsRate) || 8.33;
+        pfErRate = (epf + eps) / 100;
+        isPfActive = pfSettings.enabled !== false;
+        if (pfSettings.restrictToWageCeiling !== undefined) {
+          restrictCeiling = Boolean(pfSettings.restrictToWageCeiling);
         }
-      } catch {}
+      }
 
       if (!isPfActive) {
         monthly = 0;
@@ -314,13 +310,19 @@ export function calculateSalaryBreakdown({
     .filter((i) => i.type === 'EARNING')
     .reduce((sum, i) => sum + i.monthlyAmount, 0);
 
-  // Re-check ESIC applicability (Gross <= 21,000)
+  // Re-check ESIC applicability against the company's ESI settings (default gross <= 21,000)
+  const esiSettings = getPayrollSettingsSnapshot()?.statutory?.esi;
+  const esiEnabled = esiSettings?.enabled !== false;
+  const esiCeiling = Number(esiSettings?.wageCeiling) || 21000;
+  const esiEeRate = (Number(esiSettings?.employeeRate) || 0.75) / 100;
+  const esiErRate = (Number(esiSettings?.employerRate) || 3.25) / 100;
+  const esiApplies = esiEnabled && grossEarnings <= esiCeiling;
   for (const item of calculatedItems) {
     if (item.componentCode === 'ESI_EE' || item.componentCode === 'ESI') {
-      item.monthlyAmount = grossEarnings <= 21000 ? Math.round(grossEarnings * 0.0075) : 0;
+      item.monthlyAmount = esiApplies ? Math.ceil(grossEarnings * esiEeRate) : 0;
       item.annualAmount = item.monthlyAmount * 12;
     } else if (item.componentCode === 'ESI_ER') {
-      item.monthlyAmount = grossEarnings <= 21000 ? Math.round(grossEarnings * 0.0325) : 0;
+      item.monthlyAmount = esiApplies ? Math.ceil(grossEarnings * esiErRate) : 0;
       item.annualAmount = item.monthlyAmount * 12;
     }
   }

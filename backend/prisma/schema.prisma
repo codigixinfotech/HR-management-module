@@ -321,6 +321,7 @@ model Company {
   salaryStructureTemplates SalaryStructureTemplate[]
   salaryAssignments       EmployeeSalaryAssignment[]
   payrollRuns             PayrollRun[]
+  payrollSettings         PayrollSettings?
   complianceTypes  ComplianceType[]
   complianceTasks  ComplianceTask[]
 
@@ -736,6 +737,8 @@ model Employee {
   salaryComponents     EmployeeSalaryComponent[]
   salaryAssignments    EmployeeSalaryAssignment[]
   payslips             Payslip[]
+  payrollRunInputs     PayrollRunInput[]
+  taxDeclarations      EmployeeTaxDeclaration[]
   filedComplianceTasks ComplianceTask[]
   pfRecords            PfEmployeeRecord[]
 
@@ -1845,22 +1848,125 @@ model EmployeeSalaryComponent {
 }
 
 model PayrollRun {
-  id          String           @id @default(cuid())
-  companyId   String
-  month       Int
-  year        Int
-  status      PayrollRunStatus @default(DRAFT)
-  processedAt DateTime?
-  approvedAt  DateTime?
-  paidAt      DateTime?
-  createdAt   DateTime         @default(now())
-  updatedAt   DateTime         @updatedAt
+  id                  String           @id @default(cuid())
+  companyId           String
+  month               Int
+  year                Int
+  /// REGULAR (one per month) | OFF_CYCLE (bonus, arrears, held-salary release) | FNF (full & final)
+  runType             String           @default("REGULAR")
+  /// 1 for the regular run; off-cycle and FNF runs in the same month count up
+  sequence            Int              @default(1)
+  title               String?
+  status              PayrollRunStatus @default(DRAFT)
+  processedAt         DateTime?
+  calculatedBy        String?
+  approvedAt          DateTime?
+  approvedBy          String?
+  paidAt              DateTime?
+  paidBy              String?
+  payslipsPublishedAt DateTime?
+  payslipsPublishedBy String?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
 
-  company  Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company  Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
   payslips Payslip[]
+  inputs   PayrollRunInput[]
 
-  @@unique([companyId, month, year])
+  @@unique([companyId, month, year, runType, sequence])
   @@map("payroll_runs")
+}
+
+// Who did what to a payroll run, and why. Kept even if the run is deleted.
+model PayrollRunAudit {
+  id           String   @id @default(cuid())
+  companyId    String
+  payrollRunId String
+  action       String // CREATED, INPUT_CHANGED, CALCULATED, STATUS_CHANGED, PUBLISHED, HOLD_RELEASED, EDITED, DELETED
+  fromStatus   String?
+  toStatus     String?
+  actor        String?
+  reason       String?  @db.Text
+  details      Json?
+  createdAt    DateTime @default(now())
+
+  @@index([payrollRunId])
+  @@index([companyId, createdAt])
+  @@map("payroll_run_audits")
+}
+
+// Company payroll configuration. Each JSON section is merged over the
+// statutory defaults in payroll-settings.defaults.ts.
+model PayrollSettings {
+  id          String   @id @default(cuid())
+  companyId   String   @unique
+  statutory   Json?
+  taxPolicy   Json?
+  taxSlabs    Json?
+  salaryCycle Json?
+  processControls Json?
+  updatedBy   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@map("payroll_settings")
+}
+
+// Employee income-tax regime choice and declared deductions for one financial year.
+model EmployeeTaxDeclaration {
+  id                     String   @id @default(cuid())
+  companyId              String
+  employeeId             String
+  financialYear          String // e.g. "2026-2027"
+  regime                 String? // NEW | OLD; null = company default
+  sec80C                 Float    @default(0)
+  sec80D                 Float    @default(0)
+  hraExemption           Float    @default(0)
+  homeLoanInterest       Float    @default(0)
+  otherDeductions        Float    @default(0)
+  previousEmployerIncome Float    @default(0)
+  previousEmployerTds    Float    @default(0)
+  // Year-to-date figures from before this system was used (same employer)
+  openingTaxableIncome   Float    @default(0)
+  openingTds             Float    @default(0)
+  openingPf              Float    @default(0)
+  openingPt              Float    @default(0)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, financialYear])
+  @@index([companyId, financialYear])
+  @@map("employee_tax_declarations")
+}
+
+// Per-run, per-employee manual inputs entered before calculation.
+// Null overrides mean "use the value derived from attendance / overtime records".
+model PayrollRunInput {
+  id                     String   @id @default(cuid())
+  payrollRunId           String
+  employeeId             String
+  lopDaysOverride        Float?
+  overtimeAmountOverride Float?
+  performanceBonus       Float    @default(0)
+  salesIncentive         Float    @default(0)
+  revisionArrears        Float    @default(0)
+  oneTimeEarnings        Float    @default(0)
+  oneTimeDeductions      Float    @default(0)
+  loanEmiDeduction       Float    @default(0)
+  isHeld                 Boolean  @default(false)
+  holdReason             String?
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  payrollRun PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  employee   Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([payrollRunId, employeeId])
+  @@map("payroll_run_inputs")
 }
 
 model Payslip {
@@ -1873,6 +1979,24 @@ model Payslip {
   professionalTax Float    @default(0)
   otherDeductions Float    @default(0)
   netPay          Float
+  totalDays       Float    @default(0)
+  paidDays        Float    @default(0)
+  lopDays         Float    @default(0)
+  reimbursements  Float    @default(0) // included in grossEarnings, excluded from PF/ESI/PT wages
+  tds             Float    @default(0)
+  taxRegime       String?
+  employerEpf     Float    @default(0)
+  employerEps     Float    @default(0)
+  employerEdli    Float    @default(0)
+  employerPfAdmin Float    @default(0)
+  employerEsi     Float    @default(0)
+  employerLwf     Float    @default(0)
+  pfWage          Float    @default(0) // wages PF was contributed on (EPF wages in the ECR)
+  esiWage         Float    @default(0) // wages ESI was contributed on
+  holdReleasedAt  DateTime?
+  holdReleasedBy  String?
+  isHeld          Boolean  @default(false)
+  holdReason      String?
   createdAt       DateTime @default(now())
 
   payrollRun PayrollRun         @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
@@ -1887,14 +2011,17 @@ model PayslipComponent {
   id                String              @id @default(cuid())
   payslipId         String
   salaryComponentId String?
+  code              String?
   name              String
   type              SalaryComponentType
   amount            Float
+  sourceRef         String? // e.g. "EXPENSE_CLAIM:<id>" so a claim is only ever paid once
 
   payslip         Payslip          @relation(fields: [payslipId], references: [id], onDelete: Cascade)
   salaryComponent SalaryComponent? @relation(fields: [salaryComponentId], references: [id], onDelete: SetNull)
 
   @@index([payslipId])
+  @@index([sourceRef])
   @@map("payslip_components")
 }
 

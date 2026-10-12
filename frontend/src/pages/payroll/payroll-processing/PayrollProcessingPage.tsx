@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { payrollRunsApi, payslipsApi } from '@/api/payroll';
+import { payrollRunsApi, payslipsApi, type PayrollRunInputPatch } from '@/api/payroll';
 import {
   Calendar,
   ClipboardCheck,
@@ -37,6 +37,8 @@ import type {
   FnfSettlementRecord,
 } from './types';
 import { computeCycleDates } from './cycle-utils';
+import { usePayrollSettings } from '../payroll-settings-store';
+import { downloadText, toCsv } from '../download-utils';
 import { toast } from 'sonner';
 
 interface PayrollProcessingPageProps {
@@ -73,6 +75,11 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
   const [reviewRecords, setReviewRecords] = useState<EmployeePayrollReviewRecord[]>([]);
   const [fnfRecords, setFnfRecords] = useState<FnfSettlementRecord[]>([]);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
+  // Label of the month the review compares against (e.g. "Sep 2026"), if any
+  const [varianceComparedWith, setVarianceComparedWith] = useState<string | null>(null);
+
+  // Company payroll settings (salary cycle, statutory rates) shared with cycle-utils
+  const { settings: payrollSettings } = usePayrollSettings(companyId);
 
   // Fetch real runs from server
   const { data: serverRuns, refetch: refetchRuns, isLoading: isRunsLoading } = useQuery({
@@ -90,7 +97,12 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
         const totalNet = payslips.reduce((s: number, p: any) => s + (p.netPay || 0), 0);
         const totalDeductions = payslips.reduce(
           (s: number, p: any) =>
-            s + ((p.pf || 0) + (p.esic || 0) + (p.professionalTax || 0) + (p.otherDeductions || 0)),
+            s + ((p.pf || 0) + (p.esic || 0) + (p.professionalTax || 0) + (p.otherDeductions || 0) + (p.tds || 0)),
+          0
+        );
+        const totalEmployerContrib = payslips.reduce(
+          (s: number, p: any) =>
+            s + (p.employerEpf || 0) + (p.employerEps || 0) + (p.employerEdli || 0) + (p.employerPfAdmin || 0) + (p.employerEsi || 0) + (p.employerLwf || 0),
           0
         );
         let status: PayrollRunStatus = 'DRAFT';
@@ -99,29 +111,37 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
         else if (r.status === 'PAID') status = 'PAID';
 
         const cycle = computeCycleDates(r.month, r.year);
+        const runType: PayrollRunType = r.runType || 'REGULAR';
+        const codeSuffix = runType === 'OFF_CYCLE' ? `-OC${r.sequence ?? 1}` : runType === 'FNF' ? `-FNF${r.sequence ?? 1}` : '';
 
         return {
           id: r.id,
-          runCode: `PR-${r.year}-${String(r.month).padStart(2, '0')}`,
+          runCode: `PR-${r.year}-${String(r.month).padStart(2, '0')}${codeSuffix}`,
           month: r.month,
           monthName: MONTH_NAMES[r.month - 1] || `Month ${r.month}`,
           year: r.year,
-          runType: 'REGULAR',
-          title: `Regular Monthly Payroll - ${MONTH_NAMES[r.month - 1]} ${r.year}`,
+          runType,
+          sequence: r.sequence ?? 1,
+          title: r.title || `Regular Monthly Payroll - ${MONTH_NAMES[r.month - 1]} ${r.year}`,
           status,
           headcount: r._count?.payslips ?? payslips.length ?? 0,
           totalGross,
           totalDeductions,
           totalNet,
-          totalEmployerCost: Math.round(totalGross * 1.15),
+          totalEmployerCost: totalGross + totalEmployerContrib,
           startDate: cycle.startDate,
           endDate: cycle.endDate,
           payDate: cycle.payDate,
           cycleScheme: '26_TO_25',
           totalCycleDays: cycle.totalDays,
           calculatedAt: r.processedAt,
+          calculatedBy: r.calculatedBy || undefined,
           approvedAt: r.approvedAt,
+          approvedBy: r.approvedBy || undefined,
           paidAt: r.paidAt,
+          paidBy: r.paidBy || undefined,
+          payslipsPublishedAt: r.payslipsPublishedAt || undefined,
+          payslipsPublishedBy: r.payslipsPublishedBy || undefined,
         };
       });
 
@@ -134,63 +154,89 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
       setRuns([]);
       setSelectedRun(null);
     }
-  }, [serverRuns]);
+    // Cycle dates depend on the company's salary cycle setting
+  }, [serverRuns, payrollSettings]);
 
   // Load review records for selected run
   const loadReviewRecordsForRun = async (runId: string) => {
     try {
-      const payslips = await payslipsApi.list({ payrollRunId: runId, companyId });
+      const [payslips, variance] = await Promise.all([
+        payslipsApi.list({ payrollRunId: runId, companyId }),
+        payrollRunsApi.getVariance(runId).catch(() => null),
+      ]);
+      setVarianceComparedWith(variance?.comparedWith?.label ?? null);
+      const varianceOf = new Map((variance?.rows ?? []).map((v) => [v.employeeId, v]));
       if (payslips && payslips.length > 0) {
         const mappedRecords: EmployeePayrollReviewRecord[] = payslips.map((p) => {
-          const basic =
-            p.components?.find((c) => c.type === 'EARNING' && c.name.toLowerCase().includes('basic'))
-              ?.amount || Math.round(p.grossEarnings * 0.5);
-          const hra =
-            p.components?.find((c) => c.type === 'EARNING' && c.name.toLowerCase().includes('hra'))
-              ?.amount || Math.round(p.grossEarnings * 0.3);
-          const special =
-            p.components?.find((c) => c.type === 'EARNING' && c.name.toLowerCase().includes('special'))
-              ?.amount || Math.max(0, p.grossEarnings - basic - hra);
-          const totalDed = (p.pf || 0) + (p.esic || 0) + (p.professionalTax || 0) + (p.otherDeductions || 0);
+          const components = p.components || [];
+          const byCode = (code: string) =>
+            components
+              .filter((c) => (c.code || '').toUpperCase() === code)
+              .reduce((s, c) => s + c.amount, 0);
+          const earnings = components.filter((c) => c.type === 'EARNING');
+          const basic = byCode('BASIC') || earnings.find((c) => /\bbasic\b/i.test(c.name))?.amount || 0;
+          const hra = byCode('HRA') || earnings.find((c) => /\bhra\b|house rent/i.test(c.name))?.amount || 0;
+          const loanEmi = byCode('LOAN_EMI');
+          const tds = p.tds || 0;
+          const totalDed = (p.pf || 0) + (p.esic || 0) + (p.professionalTax || 0) + (p.otherDeductions || 0) + tds;
+          const totalDays = p.totalDays || 0;
+          const lopDays = p.lopDays || 0;
+          const hasException = p.netPay <= 0 || (totalDays > 0 && (p.paidDays ?? totalDays) < totalDays);
+          const employerPf = (p.employerEpf || 0) + (p.employerEps || 0);
+          const employerEsi = p.employerEsi || 0;
+          const employerOther = (p.employerEdli || 0) + (p.employerPfAdmin || 0);
 
           return {
             id: p.id,
             employeeId: p.employeeId,
-            employeeCode: p.employee?.employeeCode || 'EMP',
+            employeeCode: p.employee?.employeeCode || '-',
             name: p.employee ? `${p.employee.firstName} ${p.employee.lastName}` : 'Employee',
-            department: p.employee?.department?.name || 'Technology',
-            designation: p.employee?.designation?.title || 'Engineer',
-            grade: 'L2',
-            panNumber: p.employee?.panNumber || 'ABCDE1234F',
+            department: p.employee?.department?.name || '-',
+            designation: p.employee?.designation?.title || '-',
+            grade: '-',
+            panNumber: p.employee?.panNumber || 'Not provided',
             bankAccount: p.employee?.bankAccountNumber
               ? `••••${p.employee.bankAccountNumber.slice(-4)}`
-              : '••••5892',
-            templateCode: 'STD-CORP',
-            annualCtc: Math.round(p.grossEarnings * 12 * 1.15),
-            monthlyCtc: Math.round(p.grossEarnings * 1.15),
-            paidDays: 30,
-            lopDays: 0,
+              : 'Not provided',
+            templateCode: '-',
+            annualCtc: 0,
+            monthlyCtc: 0,
+            paidDays: p.paidDays ?? totalDays,
+            lopDays,
             basicSalary: basic,
-            hra: hra,
-            allowances: special,
+            hra,
+            allowances: Math.max(0, p.grossEarnings - basic - hra),
             grossPay: p.grossEarnings,
             employeePf: p.pf || 0,
             employeeEsi: p.esic || 0,
             professionalTax: p.professionalTax || 0,
-            tds: 0,
-            loanEmi: 0,
-            otherDeductions: p.otherDeductions || 0,
+            tds,
+            loanEmi,
+            otherDeductions: Math.max(0, (p.otherDeductions || 0) - loanEmi),
             totalDeductions: totalDed,
             netPay: p.netPay,
-            employerPf: p.pf || 1500,
-            employerEsi: Math.round(p.grossEarnings * 0.0325),
-            employerGratuity: Math.round(p.grossEarnings * 0.024),
-            totalEmployerCost: Math.round(p.grossEarnings * 1.15),
-            previousMonthNet: p.netPay,
-            varianceAmount: 0,
-            variancePercentage: 0,
-            hasException: false,
-            isSalaryHeld: false,
+            employerPf,
+            employerEsi,
+            employerGratuity: 0,
+            totalEmployerCost: p.grossEarnings + employerPf + employerEsi + employerOther,
+            previousMonthNet: varianceOf.get(p.employeeId)?.previousNet ?? 0,
+            varianceAmount: varianceOf.get(p.employeeId)?.varianceAmount ?? 0,
+            variancePercentage: varianceOf.get(p.employeeId)?.variancePercentage ?? 0,
+            varianceFlags: varianceOf.get(p.employeeId)?.flags ?? [],
+            hasException: hasException || (varianceOf.get(p.employeeId)?.flags ?? []).some((f) => f === 'VARIANCE' || f === 'NEW_IN_PAYROLL'),
+            exceptionReason: (varianceOf.get(p.employeeId)?.flags ?? []).includes('VARIANCE')
+              ? `Net pay changed ${varianceOf.get(p.employeeId)?.variancePercentage}% vs ${variance?.comparedWith?.label}`
+              : (varianceOf.get(p.employeeId)?.flags ?? []).includes('NEW_IN_PAYROLL')
+                ? `Not paid in ${variance?.comparedWith?.label}`
+                : p.netPay <= 0
+              ? 'Net pay is zero: deductions exceed earnings'
+              : lopDays > 0
+                ? `${lopDays} LOP day(s) deducted`
+                : hasException
+                  ? 'Partial month (joined or exited during period)'
+                  : undefined,
+            isSalaryHeld: Boolean(p.isHeld),
+            holdReason: p.holdReason || undefined,
           };
         });
         setReviewRecords(mappedRecords);
@@ -254,31 +300,16 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
 
     try {
       toast.loading('Executing payroll calculation engine...');
-      await payrollRunsApi.process(selectedRun.id);
+      const result = await payrollRunsApi.process(selectedRun.id);
       toast.dismiss();
-      toast.success('Payroll engine processed successfully! Real employee pro-rata earnings and statutory deductions updated.');
+      toast.success('Payroll calculated: earnings prorated and statutory deductions applied.');
+      for (const w of result.warnings ?? []) toast.warning(w, { duration: 12000 });
       await refetchRuns();
       await loadReviewRecordsForRun(selectedRun.id);
       setActiveTab('review');
     } catch (err: any) {
       toast.dismiss();
-      // If run wasn't in DB yet, calculate locally and update state
-      const updatedRuns = runs.map((r) => {
-        if (r.id === selectedRun.id) {
-          return {
-            ...r,
-            status: 'CALCULATED' as const,
-            calculatedAt: new Date().toISOString(),
-            calculatedBy: 'Payroll Admin',
-          };
-        }
-        return r;
-      });
-      setRuns(updatedRuns);
-      const updatedSelected = updatedRuns.find((r) => r.id === selectedRun.id);
-      if (updatedSelected) setSelectedRun(updatedSelected);
-      toast.success('Payroll calculation engine executed. Pro-rata earnings and statutory deductions updated.');
-      setActiveTab('review');
+      toast.error(err?.response?.data?.message || 'Failed to calculate payroll');
     }
   };
 
@@ -294,7 +325,7 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
       return;
     }
     try {
-      const created = await payrollRunsApi.create({ companyId, month, year });
+      const created = await payrollRunsApi.create({ companyId, month, year, runType, title });
       toast.success(`Payroll run initialized successfully for ${MONTH_NAMES[month - 1]} ${year} in DRAFT state.`);
       await refetchRuns();
       if (created?.id) {
@@ -333,9 +364,10 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
     try {
       setSelectedRun(run);
       toast.loading(`Calculating payroll for ${run.title}...`);
-      await payrollRunsApi.process(run.id);
+      const result = await payrollRunsApi.process(run.id);
       toast.dismiss();
-      toast.success(`Payroll calculated successfully for ${run.monthName} ${run.year}!`);
+      toast.success(`Payroll calculated successfully for ${run.title}.`);
+      for (const w of result.warnings ?? []) toast.warning(w, { duration: 12000 });
       await refetchRuns();
       await loadReviewRecordsForRun(run.id);
     } catch (err: any) {
@@ -360,31 +392,154 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
     }
   };
 
-  const handleUpdateRun = (updatedRun: PayrollRunItem) => {
-    setRuns((prev) => prev.map((r) => (r.id === updatedRun.id ? updatedRun : r)));
-    if (selectedRun?.id === updatedRun.id) {
-      setSelectedRun(updatedRun);
+  // Only the title can change; month, year and run type are fixed once created
+  const handleUpdateRun = async (updatedRun: PayrollRunItem) => {
+    try {
+      await payrollRunsApi.update(updatedRun.id, { title: updatedRun.title });
+      toast.success(`Payroll run renamed to "${updatedRun.title}".`);
+      await refetchRuns();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to rename payroll run');
+    }
+  };
+
+  /** Salary register for a run as CSV: one row per employee, one column per component. */
+  const handleExportRegister = async (run: PayrollRunItem) => {
+    try {
+      const reg = await payrollRunsApi.getRegister(run.id);
+      const header = [
+        'Employee Code', 'Name', 'Department', 'Designation', 'PAN', 'UAN', 'Bank Account', 'IFSC',
+        'Total Days', 'Paid Days', 'LOP Days',
+        ...reg.earningColumns, 'Gross Earnings',
+        ...reg.deductionColumns, 'Total Deductions', 'Net Pay',
+        'Employer PF', 'Employer EDLI + Admin', 'Employer ESI', 'Employer LWF', 'Cost to Company', 'Tax Regime', 'On Hold',
+      ];
+      const rows = reg.rows.map((r) => [
+        r.employeeCode, r.name, r.department, r.designation, r.pan, r.uan, r.bankAccount, r.ifsc,
+        r.totalDays, r.paidDays, r.lopDays,
+        ...reg.earningColumns.map((c) => r.earnings[c] ?? 0), r.grossEarnings,
+        ...reg.deductionColumns.map((c) => r.deductions[c] ?? 0), r.totalDeductions, r.netPay,
+        r.employerPf, r.employerEdliAdmin, r.employerEsi, r.employerLwf, r.costToCompany, r.taxRegime, r.onHold ? 'Yes' : 'No',
+      ]);
+      downloadText(`salary-register-${run.runCode}.csv`, toCsv(header, rows));
+      toast.success(`Salary register downloaded: ${reg.rows.length} employee(s).`);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to export the salary register');
+    }
+  };
+
+  /** Moves the run one step back (APPROVED -> CALCULATED, CALCULATED -> DRAFT) with a reason. */
+  const handleRevertRun = async (reason: string) => {
+    if (!selectedRun?.id) return false;
+    const target = selectedRun.status === 'APPROVED' ? 'PROCESSED' : 'DRAFT';
+    try {
+      await payrollRunsApi.updateStatus(selectedRun.id, target, reason);
+      toast.warning(`Payroll run reverted to ${target === 'PROCESSED' ? 'CALCULATED' : 'DRAFT'}.`);
+      await refetchRuns();
+      return true;
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to revert the payroll run');
+      return false;
+    }
+  };
+
+  const handlePublishRun = async () => {
+    if (!selectedRun?.id) return;
+    try {
+      await payrollRunsApi.publish(selectedRun.id);
+      toast.success('Payslips published. Employees can now see them.');
+      await refetchRuns();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to publish payslips');
+    }
+  };
+
+  const handleMarkPaid = async () => {
+    if (!selectedRun?.id) return;
+    try {
+      await payrollRunsApi.updateStatus(selectedRun.id, 'PAID');
+      toast.success('Payroll marked as paid. It is now locked.');
+      await refetchRuns();
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to mark the payroll run as paid');
+    }
+  };
+
+  const handleReleaseHold = async (payslipId: string) => {
+    if (!selectedRun?.id) return;
+    try {
+      await payrollRunsApi.releaseHold(selectedRun.id, payslipId, 'Released from payroll review');
+      toast.success('Held salary released. It now appears in the bank transfer file.');
+      await loadReviewRecordsForRun(selectedRun.id);
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to release the held salary');
     }
   };
 
   const handleAdvanceStatus = async (nextStatus: PayrollRunStatus) => {
+    if (!selectedRun?.id) return;
     try {
-      let backendStatus: any = nextStatus;
-      if (nextStatus === 'CALCULATED') backendStatus = 'PROCESSED';
-      if (['APPROVED', 'PAID'].includes(backendStatus)) {
-        await payrollRunsApi.updateStatus(selectedRun.id, backendStatus);
+      if (nextStatus === 'APPROVED' || nextStatus === 'PAID') {
+        await payrollRunsApi.updateStatus(selectedRun.id, nextStatus);
+        toast.success(`Payroll run ${nextStatus === 'PAID' ? 'marked as paid' : 'approved'}.`);
       }
       await refetchRuns();
     } catch (err: any) {
-      console.warn('Backend status update warning:', err);
+      toast.error(err?.response?.data?.message || 'Failed to update payroll run status');
     }
   };
 
-  const handleResolveCheck = (checkId: string) => {
+  const reloadRunInputs = async () => {
+    if (!selectedRun?.id) return;
+    const runId = selectedRun.id;
+    const [att, vars] = await Promise.all([
+      payrollRunsApi.getAttendanceLop(runId),
+      payrollRunsApi.getVariableInputs(runId),
+    ]);
+    setAttendanceRecords(att);
+    setVariableRecords(vars);
+  };
+
+  /** Saves one employee's run inputs; returns false when the backend rejected the change. */
+  const handleSaveRunInput = async (employeeId: string, patch: PayrollRunInputPatch) => {
+    if (!selectedRun?.id) return false;
+    const runId = selectedRun.id;
+    try {
+      const res = await payrollRunsApi.saveInput(runId, employeeId, patch);
+      const isHoldOnly = Object.keys(patch).every((k) => k === 'isHeld' || k === 'holdReason');
+      await reloadRunInputs();
+      if (isHoldOnly) {
+        await loadReviewRecordsForRun(runId);
+      } else if (res.requiresRecalculation) {
+        toast.info('Inputs changed: the run is back in DRAFT. Recalculate payroll to apply them.');
+        await refetchRuns();
+      }
+      return true;
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to save payroll input');
+      await reloadRunInputs().catch(() => undefined);
+      return false;
+    }
+  };
+
+  // A warning can be accepted to proceed; it is never marked resolved locally.
+  // Critical items stay blocking until the server finds nothing to fix.
+  const handleAcknowledgeCheck = (checkId: string) => {
     setChecklist((prev) =>
-      prev.map((c) => (c.id === checkId ? { ...c, isResolved: true, affectedCount: 0 } : c))
+      prev.map((c) => (c.id === checkId && c.severity !== 'CRITICAL' ? { ...c, acknowledged: true } : c))
     );
-    toast.success('Diagnostic check resolved.');
+  };
+
+  /** Re-runs the pre-run checks on the server, keeping warnings already accepted this session. */
+  const reloadChecklist = async () => {
+    if (!selectedRun?.id) return;
+    const fresh: PreRunCheckItem[] = await payrollRunsApi.getDiagnostics(selectedRun.id);
+    setChecklist((prev) =>
+      fresh.map((c) => ({
+        ...c,
+        acknowledged: !c.isResolved && c.severity !== 'CRITICAL' && !!prev.find((p) => p.id === c.id)?.acknowledged,
+      }))
+    );
   };
 
   const handleApproveRun = async () => {
@@ -394,21 +549,7 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
       toast.success('Payroll approved by Checker. Locked against edits and ready for Bank Transfer.');
       await refetchRuns();
     } catch (err: any) {
-      // Fallback update in state
-      const updatedRuns = runs.map((r) => {
-        if (r.id === selectedRun.id) {
-          return {
-            ...r,
-            status: 'APPROVED' as const,
-            approvedAt: new Date().toISOString(),
-            approvedBy: 'Finance Controller (Checker)',
-          };
-        }
-        return r;
-      });
-      setRuns(updatedRuns);
-      const current = updatedRuns.find((r) => r.id === selectedRun.id);
-      if (current) setSelectedRun(current);
+      toast.error(err?.response?.data?.message || 'Failed to approve payroll run');
     }
   };
 
@@ -469,67 +610,6 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
         </div>
       </div>
 
-      {/* ── TOP FINANCIAL METRICS CARDS ── */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <Card className="shadow-2xs border-border/80 bg-card">
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Active Period Run</p>
-              <p className="text-lg font-bold text-foreground mt-0.5">{activeRun.monthName} {activeRun.year}</p>
-              <p className="text-[10px] text-indigo-600 font-semibold mt-1">Status: {activeRun.status}</p>
-            </div>
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-500/10 text-indigo-600 shrink-0">
-              <Calendar className="h-5 w-5" />
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="shadow-2xs border-border/80 bg-card">
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Gross Wages</p>
-              <p className="text-2xl font-bold text-foreground mt-0.5">
-                ₹{activeRun.totalGross.toLocaleString('en-IN')}
-              </p>
-              <p className="text-[10px] text-muted-foreground mt-1">Headcount: {activeRun.headcount} Staff</p>
-            </div>
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-purple-500/10 text-purple-600 shrink-0">
-              <DollarSign className="h-5 w-5" />
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="shadow-2xs border-border/80 bg-card">
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Total Deductions</p>
-              <p className="text-2xl font-bold text-rose-600 mt-0.5">
-                -₹{activeRun.totalDeductions.toLocaleString('en-IN')}
-              </p>
-              <p className="text-[10px] text-rose-600 font-semibold mt-1">PF, ESIC, PT, TDS, Loan</p>
-            </div>
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-rose-500/10 text-rose-600 shrink-0">
-              <Building className="h-5 w-5" />
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="shadow-2xs border-border/80 bg-card">
-          <CardContent className="p-4 flex items-center justify-between">
-            <div>
-              <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Net Payout</p>
-              <p className="text-2xl font-bold text-emerald-600 mt-0.5">
-                ₹{activeRun.totalNet.toLocaleString('en-IN')}
-              </p>
-              <p className="text-[10px] text-emerald-600 font-semibold mt-1">Ready for Bank Transfer</p>
-            </div>
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 shrink-0">
-              <CheckCircle2 className="h-5 w-5" />
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-
       {/* ── WORKFLOW TABS (LEFT-ALIGNED) ── */}
       <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
         <div className="flex items-center justify-start w-full">
@@ -568,6 +648,8 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
             onCreateRun={handleCreateNewRun}
             onAdvanceStatus={handleAdvanceStatus}
             onOpenWizard={handleOpenWizard}
+            onExportRegister={handleExportRegister}
+            onRevertRun={handleRevertRun}
           />
         </TabsContent>
 
@@ -584,12 +666,13 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
       <PayrollRunWizardModal
         isOpen={isWizardOpen}
         onClose={() => setIsWizardOpen(false)}
-        run={wizardRun || activeRun}
+        run={runs.find((r) => r.id === (wizardRun || activeRun)?.id) || wizardRun || activeRun}
         initialStep={wizardInitialStep}
         attendanceRecords={attendanceRecords}
         onUpdateAttendance={setAttendanceRecords}
         checklist={checklist}
-        onResolveCheck={handleResolveCheck}
+        onAcknowledgeCheck={handleAcknowledgeCheck}
+        onReloadChecklist={reloadChecklist}
         onGoToStructure={() => navigate('/payroll/structure')}
         variableRecords={variableRecords}
         onUpdateVariable={setVariableRecords}
@@ -604,6 +687,14 @@ export function PayrollProcessingPage({ companyId }: PayrollProcessingPageProps)
           }
         }}
         onApproveRun={handleApproveRun}
+        onRevertRun={handleRevertRun}
+        onPublishRun={handlePublishRun}
+        onMarkPaid={handleMarkPaid}
+        onReleaseHold={handleReleaseHold}
+        onLoadAudit={() => payrollRunsApi.getAudit((wizardRun || activeRun).id)}
+        varianceComparedWith={varianceComparedWith}
+        onSaveInput={handleSaveRunInput}
+        onReloadInputs={reloadRunInputs}
         isCalculating={isLoadingDetails}
       />
     </div>

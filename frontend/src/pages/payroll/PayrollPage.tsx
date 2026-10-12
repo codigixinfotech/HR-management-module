@@ -54,7 +54,7 @@ export default function PayrollPage() {
   });
 
   const grossTotal = latestPayslips?.reduce((sum, p) => sum + p.grossEarnings, 0) ?? 0;
-  const statutoryTotal = latestPayslips?.reduce((sum, p) => sum + p.pf + p.esic + p.professionalTax, 0) ?? 0;
+  const statutoryTotal = latestPayslips?.reduce((sum, p) => sum + p.pf + p.esic + p.professionalTax + (p.tds || 0), 0) ?? 0;
   const netTotal = latestPayslips?.reduce((sum, p) => sum + p.netPay, 0) ?? 0;
 
   return (
@@ -140,7 +140,7 @@ export default function PayrollPage() {
 
       {activeTab === 'payslips' && <PayslipsTab companyId={companyId} />}
 
-      {activeTab === 'bank-transfer' && <BankTransferTab />}
+      {activeTab === 'bank-transfer' && <BankTransferTab companyId={companyId} />}
 
       {activeTab === 'reports' && <PayrollReportsTab companyId={companyId} />}
 

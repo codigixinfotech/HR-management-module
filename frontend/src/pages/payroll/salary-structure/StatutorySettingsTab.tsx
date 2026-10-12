@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ShieldCheck,
   Building2,
@@ -40,6 +40,7 @@ import {
 } from '@/components/ui/dialog';
 import { toast } from 'sonner';
 import { INITIAL_STATUTORY_SETTINGS, type StatutorySettingsData, type ProfessionalTaxSlab } from './mock-data';
+import { usePayrollSettings } from '../payroll-settings-store';
 
 // Preset Indian States with standard official PT rules
 const PRESET_INDIAN_STATES = [
@@ -143,17 +144,15 @@ const PRESET_INDIAN_STATES = [
   },
 ];
 
-export function StatutorySettingsTab() {
-  // Load persisted settings or fallback to initial defaults
-  const [settings, setSettings] = useState<StatutorySettingsData>(() => {
-    try {
-      const saved = localStorage.getItem('company_statutory_settings');
-      if (saved) return JSON.parse(saved);
-    } catch {
-      // ignore
-    }
-    return INITIAL_STATUTORY_SETTINGS;
-  });
+export function StatutorySettingsTab({ companyId }: { companyId?: string }) {
+  // Settings live on the server and drive the payroll engine; edits stay local until saved
+  const { settings: serverSettings, save, reset, isLoading } = usePayrollSettings(companyId);
+  const [settings, setSettings] = useState<StatutorySettingsData>(INITIAL_STATUTORY_SETTINGS);
+  const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
+    if (serverSettings?.statutory) setSettings(serverSettings.statutory);
+  }, [serverSettings]);
 
   const [selectedPtState, setSelectedPtState] = useState<string>('MH');
 
@@ -202,25 +201,30 @@ export function StatutorySettingsTab() {
   const activePtStateConfig =
     settings.professionalTax.states.find((s) => s.code === selectedPtState) || settings.professionalTax.states[0];
 
-  const handleSave = () => {
+  const handleSave = async () => {
+    setIsSaving(true);
     try {
-      localStorage.setItem('company_statutory_settings', JSON.stringify(settings));
-      window.dispatchEvent(new Event('statutory_settings_updated'));
-    } catch {
-      // ignore
+      const doc = await save({ statutory: settings });
+      setSettings(doc.statutory);
+      toast.success('Statutory settings saved. Payroll calculations now use these rates.');
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to save statutory settings');
+    } finally {
+      setIsSaving(false);
     }
-    toast.success('Statutory settings successfully updated and saved for active entity.');
   };
 
-  const handleResetDefaults = () => {
-    setSettings(INITIAL_STATUTORY_SETTINGS);
+  const handleResetDefaults = async () => {
+    setIsSaving(true);
     try {
-      localStorage.setItem('company_statutory_settings', JSON.stringify(INITIAL_STATUTORY_SETTINGS));
-      window.dispatchEvent(new Event('statutory_settings_updated'));
-    } catch {
-      // ignore
+      const doc = await reset('statutory');
+      setSettings(doc.statutory);
+      toast.info('Restored statutory settings to government standard defaults.');
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to reset statutory settings');
+    } finally {
+      setIsSaving(false);
     }
-    toast.info('Restored statutory settings to government standard defaults.');
   };
 
   // Helper to update PT slabs for selected state
@@ -412,6 +416,7 @@ export function StatutorySettingsTab() {
             variant="outline"
             size="sm"
             onClick={handleResetDefaults}
+            disabled={isSaving || isLoading}
             className="h-8 text-xs font-medium gap-1 text-muted-foreground hover:text-foreground"
           >
             <RotateCcw className="h-3.5 w-3.5" /> Reset Defaults
@@ -419,9 +424,10 @@ export function StatutorySettingsTab() {
           <Button
             size="sm"
             onClick={handleSave}
+            disabled={isSaving || isLoading}
             className="h-8 text-xs font-semibold gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs"
           >
-            <Save className="h-3.5 w-3.5" /> Save Statutory Settings
+            <Save className="h-3.5 w-3.5" /> {isSaving ? 'Saving…' : 'Save Statutory Settings'}
           </Button>
         </div>
       </div>

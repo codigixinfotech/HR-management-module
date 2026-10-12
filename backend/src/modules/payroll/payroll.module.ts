@@ -11,6 +11,14 @@ import { PayrollRunsController } from './payroll-runs.controller';
 import { PayrollRunsService } from './payroll-runs.service';
 import { PayslipsController } from './payslips.controller';
 import { PayslipsService } from './payslips.service';
+import { PayrollSettingsController } from './payroll-settings.controller';
+import { PayrollSettingsService } from './payroll-settings.service';
+import { TaxDeclarationsController } from './tax-declarations.controller';
+import { TaxDeclarationsService } from './tax-declarations.service';
+import { TaxReportsController } from './tax-reports.controller';
+import { TaxReportsService } from './tax-reports.service';
+import { PayrollAuditService } from './payroll-audit.service';
+import { PayrollOutputsService } from './payroll-outputs.service';
 
 @Module({
   controllers: [
@@ -20,6 +28,9 @@ import { PayslipsService } from './payslips.service';
     SalaryAssignmentsController,
     PayrollRunsController,
     PayslipsController,
+    PayrollSettingsController,
+    TaxDeclarationsController,
+    TaxReportsController,
   ],
   providers: [
     SalaryComponentsService,
@@ -28,6 +39,11 @@ import { PayslipsService } from './payslips.service';
     SalaryAssignmentsService,
     PayrollRunsService,
     PayslipsService,
+    PayrollSettingsService,
+    TaxDeclarationsService,
+    TaxReportsService,
+    PayrollAuditService,
+    PayrollOutputsService,
   ],
   exports: [
     SalaryComponentsService,
@@ -36,6 +52,7 @@ import { PayslipsService } from './payslips.service';
     SalaryAssignmentsService,
     PayrollRunsService,
     PayslipsService,
+    PayrollSettingsService,
   ],
 })
 export class PayrollModule {}

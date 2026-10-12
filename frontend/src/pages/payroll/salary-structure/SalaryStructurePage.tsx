@@ -15,6 +15,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useCompany } from '@/context/CompanyContext';
 import { salaryComponentsApi, salaryTemplatesApi, salaryAssignmentsApi } from '@/api/payroll';
 import { employeesApi } from '@/api/employees';
+import { usePayrollSettings } from '../payroll-settings-store';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -41,6 +42,9 @@ export function SalaryStructurePage({ companyId }: SalaryStructurePageProps) {
   const [activeTab, setActiveTab] = useState('components');
   const { activeCompanyId } = useCompany();
   const effectiveCompanyId = activeCompanyId || companyId;
+
+  // Company statutory / tax settings from the server, shared with the formula engine
+  usePayrollSettings(effectiveCompanyId);
 
   // Master State initialized with live DB data
   const [components, setComponents] = useState<SalaryComponentItem[]>(MASTER_SALARY_COMPONENTS);
@@ -470,12 +474,12 @@ export function SalaryStructurePage({ companyId }: SalaryStructurePageProps) {
 
         {/* Tab 4: Statutory Settings */}
         <TabsContent value="statutory">
-          <StatutorySettingsTab />
+          <StatutorySettingsTab companyId={effectiveCompanyId} />
         </TabsContent>
 
         {/* Tab 5: Tax Settings */}
         <TabsContent value="tax">
-          <TaxSettingsTab />
+          <TaxSettingsTab companyId={effectiveCompanyId} />
         </TabsContent>
 
         {/* Tab 6: Wage Rule Compliance */}

@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useEffect, useState, useMemo } from 'react';
 import {
   FileText,
   Calculator,
@@ -26,6 +26,8 @@ import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { toast } from 'sonner';
 import { TAX_REGIMES_CONFIG, type TaxRegimeData } from './mock-data';
+import { usePayrollSettings } from '../payroll-settings-store';
+import { TaxDeclarationsPanel } from './TaxDeclarationsPanel';
 
 interface CompanyTaxPolicy {
   defaultRegime: 'NEW' | 'OLD';
@@ -63,20 +65,24 @@ const DEFAULT_TAX_POLICY: CompanyTaxPolicy = {
   oldRegimeStdDed: 50000,
 };
 
-export function TaxSettingsTab() {
-  const [selectedFy, setSelectedFy] = useState<string>('2025-2026');
-  const [activeSubTab, setActiveSubTab] = useState<'policy' | 'slabs' | 'simulator'>('policy');
+/** Financial year label for today, e.g. "2026-2027" (the year starts in April). */
+function currentFinancialYear(): string {
+  const now = new Date();
+  const start = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+  return `${start}-${start + 1}`;
+}
 
-  // Load persisted company tax policy or fallback to defaults
-  const [policy, setPolicy] = useState<CompanyTaxPolicy>(() => {
-    try {
-      const saved = localStorage.getItem('company_tax_policy');
-      if (saved) return JSON.parse(saved);
-    } catch {
-      // ignore
-    }
-    return DEFAULT_TAX_POLICY;
-  });
+export function TaxSettingsTab({ companyId }: { companyId?: string }) {
+  const { settings: serverSettings, save, isLoading } = usePayrollSettings(companyId);
+  const [selectedFy, setSelectedFy] = useState<string>(currentFinancialYear());
+  const [activeSubTab, setActiveSubTab] = useState<'policy' | 'slabs' | 'simulator' | 'declarations'>('policy');
+  const [isSaving, setIsSaving] = useState(false);
+
+  // Company tax policy lives on the server and drives monthly TDS; edits stay local until saved
+  const [policy, setPolicy] = useState<CompanyTaxPolicy>(DEFAULT_TAX_POLICY);
+  useEffect(() => {
+    if (serverSettings?.taxPolicy) setPolicy(serverSettings.taxPolicy);
+  }, [serverSettings]);
 
   // Interactive Tax Sandbox
   const [testSalary, setTestSalary] = useState<number>(1200000);
@@ -84,15 +90,46 @@ export function TaxSettingsTab() {
   const [testHraExemption, setTestHraExemption] = useState<number>(120000); // HRA
   const [test80DExemption, setTest80DExemption] = useState<number>(25000); // 80D
 
-  const currentConfig: TaxRegimeData = TAX_REGIMES_CONFIG[selectedFy] || TAX_REGIMES_CONFIG['2025-2026'];
+  const fyOptions = Object.keys(serverSettings?.taxSlabs ?? TAX_REGIMES_CONFIG).sort();
+  const currentConfig: TaxRegimeData & {
+    newRegime: { rebate87AMax?: number; rebate87AMarginalRelief?: boolean };
+    oldRegime: { rebate87AMax?: number; rebate87AMarginalRelief?: boolean };
+  } =
+    serverSettings?.taxSlabs?.[selectedFy] ??
+    serverSettings?.taxSlabs?.[fyOptions[fyOptions.length - 1]] ??
+    TAX_REGIMES_CONFIG[selectedFy] ??
+    TAX_REGIMES_CONFIG['2025-2026'];
 
-  const handleSavePolicy = () => {
+  const handleSavePolicy = async () => {
+    setIsSaving(true);
     try {
-      localStorage.setItem('company_tax_policy', JSON.stringify(policy));
-    } catch {
-      // ignore
+      const doc = await save({ taxPolicy: policy });
+      setPolicy(doc.taxPolicy);
+      toast.success('Tax & TDS settings saved. Monthly TDS now uses this policy.');
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Failed to save tax settings');
+    } finally {
+      setIsSaving(false);
     }
-    toast.success('Tax & TDS settings saved successfully for FY ' + selectedFy);
+  };
+
+  // Slab tax for a taxable income (slab minimums are inclusive, e.g. 400001)
+  const slabTax = (taxable: number, slabs: Array<{ min: number; max: number; rate: number }>) =>
+    slabs.reduce((sum, slab) => {
+      const lower = slab.min > 0 ? slab.min - 1 : 0;
+      return taxable > lower ? sum + ((Math.min(taxable, slab.max) - lower) * slab.rate) / 100 : sum;
+    }, 0);
+
+  // Section 87A: rebate up to the cap; the new regime also has marginal relief above the limit
+  const applyRebate = (
+    tax: number,
+    taxable: number,
+    regime: { rebate87ALimit: number; rebate87AMax?: number; rebate87AMarginalRelief?: boolean },
+  ) => {
+    if (!policy.autoRebate87A) return tax;
+    if (taxable <= regime.rebate87ALimit) return Math.max(0, tax - (regime.rebate87AMax ?? tax));
+    if (regime.rebate87AMarginalRelief) return Math.min(tax, taxable - regime.rebate87ALimit);
+    return tax;
   };
 
   // Tax computation simulator
@@ -100,19 +137,11 @@ export function TaxSettingsTab() {
     // 1. New Regime Calculation
     const newStdDed = policy.autoStandardDeduction ? policy.newRegimeStdDed : 0;
     const newTaxableIncome = Math.max(0, testSalary - newStdDed);
-    let newRawTax = 0;
-
-    for (const slab of currentConfig.newRegime.slabs) {
-      if (newTaxableIncome > slab.min) {
-        const taxableAmountInSlab = Math.min(newTaxableIncome, slab.max) - slab.min;
-        newRawTax += (taxableAmountInSlab * slab.rate) / 100;
-      }
-    }
-
-    // Section 87A Rebate in New Regime (up to rebate87ALimit)
-    if (policy.autoRebate87A && newTaxableIncome <= currentConfig.newRegime.rebate87ALimit) {
-      newRawTax = 0;
-    }
+    const newRawTax = applyRebate(
+      slabTax(newTaxableIncome, currentConfig.newRegime.slabs),
+      newTaxableIncome,
+      currentConfig.newRegime,
+    );
     const newCess = Math.round(newRawTax * (policy.cessRate / 100));
     const newTotalTax = newRawTax + newCess;
 
@@ -122,18 +151,11 @@ export function TaxSettingsTab() {
     const capped80D = Math.min(test80DExemption, policy.sec80DLimit);
     const totalOldDeductions = oldStdDed + capped80C + testHraExemption + capped80D;
     const oldTaxableIncome = Math.max(0, testSalary - totalOldDeductions);
-    let oldRawTax = 0;
-
-    for (const slab of currentConfig.oldRegime.slabs) {
-      if (oldTaxableIncome > slab.min) {
-        const taxableAmountInSlab = Math.min(oldTaxableIncome, slab.max) - slab.min;
-        oldRawTax += (taxableAmountInSlab * slab.rate) / 100;
-      }
-    }
-
-    if (policy.autoRebate87A && oldTaxableIncome <= currentConfig.oldRegime.rebate87ALimit) {
-      oldRawTax = 0;
-    }
+    const oldRawTax = applyRebate(
+      slabTax(oldTaxableIncome, currentConfig.oldRegime.slabs),
+      oldTaxableIncome,
+      currentConfig.oldRegime,
+    );
     const oldCess = Math.round(oldRawTax * (policy.cessRate / 100));
     const oldTotalTax = oldRawTax + oldCess;
 
@@ -177,17 +199,21 @@ export function TaxSettingsTab() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="2025-2026">FY 2025-2026</SelectItem>
-                <SelectItem value="2026-2027">FY 2026-2027</SelectItem>
+                {fyOptions.map((fy) => (
+                  <SelectItem key={fy} value={fy}>
+                    FY {fy}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
 
           <Button
             onClick={handleSavePolicy}
+            disabled={isSaving || isLoading}
             className="h-8 text-xs font-semibold gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs"
           >
-            <Save className="h-3.5 w-3.5" /> Save Tax Settings
+            <Save className="h-3.5 w-3.5" /> {isSaving ? 'Saving…' : 'Save Tax Settings'}
           </Button>
         </div>
       </div>
@@ -267,6 +293,9 @@ export function TaxSettingsTab() {
           </TabsTrigger>
           <TabsTrigger value="slabs" className="text-xs font-bold px-4 h-8 gap-1.5">
             <FileText className="h-3.5 w-3.5" /> CBDT Slabs & Rates ({selectedFy})
+          </TabsTrigger>
+          <TabsTrigger value="declarations" className="text-xs font-bold px-4 h-8 gap-1.5">
+            <Building2 className="h-3.5 w-3.5" /> Employee Declarations
           </TabsTrigger>
           <TabsTrigger value="simulator" className="text-xs font-bold px-4 h-8 gap-1.5">
             <Calculator className="h-3.5 w-3.5" /> Live Regime Comparison & TDS Simulator
@@ -612,6 +641,14 @@ export function TaxSettingsTab() {
         {/* ══════════════════════════════════════════════════════════════════
             TAB 3: LIVE TAX SIMULATOR & TDS CALCULATOR
         ══════════════════════════════════════════════════════════════════ */}
+        <TabsContent value="declarations" className="space-y-5">
+          <TaxDeclarationsPanel
+            companyId={companyId}
+            financialYear={selectedFy}
+            defaultRegime={policy.defaultRegime}
+          />
+        </TabsContent>
+
         <TabsContent value="simulator" className="space-y-5">
           <Card className="border-indigo-200 dark:border-indigo-900/60 shadow-md bg-gradient-to-br from-card to-indigo-50/15">
             <CardHeader className="pb-3 border-b border-border/60">

@@ -2,6 +2,8 @@ import { useQuery } from '@tanstack/react-query';
 import { payrollRunsApi, payslipsApi } from '@/api/payroll';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { TaxReportsPanel } from './TaxReportsPanel';
+import { StatutoryOutputsPanel } from './StatutoryOutputsPanel';
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -16,8 +18,9 @@ export function PayrollReportsTab({ companyId }: { companyId?: string }) {
   });
 
   const { data: payslips, isLoading: payslipsLoading } = useQuery({
-    queryKey: ['payslips', ''],
-    queryFn: () => payslipsApi.list({}),
+    queryKey: ['payslips', companyId],
+    queryFn: () => payslipsApi.list({ companyId }),
+    enabled: !!companyId,
   });
 
   const isLoading = runsLoading || payslipsLoading;
@@ -30,12 +33,13 @@ export function PayrollReportsTab({ companyId }: { companyId?: string }) {
         run,
         employees: runPayslips.length,
         gross: runPayslips.reduce((sum, p) => sum + p.grossEarnings, 0),
-        deductions: runPayslips.reduce((sum, p) => sum + p.pf + p.esic + p.professionalTax + p.otherDeductions, 0),
+        deductions: runPayslips.reduce((sum, p) => sum + p.pf + p.esic + p.professionalTax + p.otherDeductions + (p.tds || 0), 0),
         net: runPayslips.reduce((sum, p) => sum + p.netPay, 0),
       };
     });
 
   return (
+    <div className="space-y-6">
     <Card className="shadow-2xs">
       <CardHeader>
         <CardTitle className="text-base font-semibold">Payroll Cost Summary</CardTitle>
@@ -83,5 +87,8 @@ export function PayrollReportsTab({ companyId }: { companyId?: string }) {
         </Table>
       </CardContent>
     </Card>
+    <StatutoryOutputsPanel companyId={companyId} />
+    <TaxReportsPanel companyId={companyId} />
+    </div>
   );
 }

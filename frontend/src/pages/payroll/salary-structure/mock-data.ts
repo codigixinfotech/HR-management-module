@@ -948,65 +948,43 @@ export const INITIAL_STATUTORY_SETTINGS: StatutorySettingsData = {
   ],
 };
 
-// Tax Slabs (Old vs New Regimes for FY 2025-26 & FY 2026-27)
+// Tax Slabs (Old vs New Regimes). Fallback only: the server's payroll settings are
+// authoritative. FY 2025-26 per Budget 2025; FY 2026-27 carries the same slabs.
+
+const NEW_REGIME_FY26 = {
+  standardDeduction: 75000,
+  rebate87ALimit: 1200000,
+  rebate87AMax: 60000,
+  rebate87AMarginalRelief: true,
+  cessRate: 4,
+  slabs: [
+    { min: 0, max: 400000, rate: 0 },
+    { min: 400001, max: 800000, rate: 5 },
+    { min: 800001, max: 1200000, rate: 10 },
+    { min: 1200001, max: 1600000, rate: 15 },
+    { min: 1600001, max: 2000000, rate: 20 },
+    { min: 2000001, max: 2400000, rate: 25 },
+    { min: 2400001, max: 999999999, rate: 30 },
+  ],
+};
+
+const OLD_REGIME = {
+  standardDeduction: 50000,
+  rebate87ALimit: 500000,
+  rebate87AMax: 12500,
+  rebate87AMarginalRelief: false,
+  sec80CLimit: 150000,
+  sec80DLimit: 25000,
+  cessRate: 4,
+  slabs: [
+    { min: 0, max: 250000, rate: 0 },
+    { min: 250001, max: 500000, rate: 5 },
+    { min: 500001, max: 1000000, rate: 20 },
+    { min: 1000001, max: 999999999, rate: 30 },
+  ],
+};
 
 export const TAX_REGIMES_CONFIG: Record<string, TaxRegimeData> = {
-  '2025-2026': {
-    fy: '2025-2026',
-    newRegime: {
-      standardDeduction: 75000,
-      rebate87ALimit: 700000,
-      cessRate: 4,
-      slabs: [
-        { min: 0, max: 300000, rate: 0 },
-        { min: 300001, max: 700000, rate: 5 },
-        { min: 700001, max: 1000000, rate: 10 },
-        { min: 1000001, max: 1200000, rate: 15 },
-        { min: 1200001, max: 1500000, rate: 20 },
-        { min: 1500001, max: 99999999, rate: 30 },
-      ],
-    },
-    oldRegime: {
-      standardDeduction: 50000,
-      rebate87ALimit: 500000,
-      sec80CLimit: 150000,
-      sec80DLimit: 25000,
-      cessRate: 4,
-      slabs: [
-        { min: 0, max: 250000, rate: 0 },
-        { min: 250001, max: 500000, rate: 5 },
-        { min: 500001, max: 1000000, rate: 20 },
-        { min: 1000001, max: 99999999, rate: 30 },
-      ],
-    },
-  },
-  '2026-2027': {
-    fy: '2026-2027',
-    newRegime: {
-      standardDeduction: 75000,
-      rebate87ALimit: 775000,
-      cessRate: 4,
-      slabs: [
-        { min: 0, max: 400000, rate: 0 },
-        { min: 400001, max: 800000, rate: 5 },
-        { min: 800001, max: 1200000, rate: 10 },
-        { min: 1200001, max: 1600000, rate: 15 },
-        { min: 1600001, max: 2000000, rate: 20 },
-        { min: 2000001, max: 99999999, rate: 30 },
-      ],
-    },
-    oldRegime: {
-      standardDeduction: 50000,
-      rebate87ALimit: 500000,
-      sec80CLimit: 150000,
-      sec80DLimit: 25000,
-      cessRate: 4,
-      slabs: [
-        { min: 0, max: 250000, rate: 0 },
-        { min: 250001, max: 500000, rate: 5 },
-        { min: 500001, max: 1000000, rate: 20 },
-        { min: 1000001, max: 99999999, rate: 30 },
-      ],
-    },
-  },
+  '2025-2026': { fy: '2025-2026', newRegime: NEW_REGIME_FY26, oldRegime: OLD_REGIME },
+  '2026-2027': { fy: '2026-2027', newRegime: NEW_REGIME_FY26, oldRegime: OLD_REGIME },
 };

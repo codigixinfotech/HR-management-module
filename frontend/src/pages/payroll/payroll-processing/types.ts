@@ -48,6 +48,10 @@ export interface PayrollRunItem {
   paidAt?: string;
   paidBy?: string;
   isBankTransferDone?: boolean;
+  /** Off-cycle / F&F runs are numbered within their month */
+  sequence?: number;
+  payslipsPublishedAt?: string;
+  payslipsPublishedBy?: string;
 }
 
 export interface PreRunCheckItem {
@@ -57,8 +61,21 @@ export interface PreRunCheckItem {
   title: string;
   description: string;
   affectedCount: number;
-  affectedEmployees: Array<{ id: string; name: string; code: string; detail: string }>;
+  affectedEmployees: Array<{
+    id: string;
+    employeeId?: string;
+    name: string;
+    code: string;
+    detail: string;
+    /** Screen where the problem is fixed, e.g. the employee profile */
+    fixPath?: string;
+  }>;
+  /** Label for the fix action, e.g. "Add bank details" */
+  fixLabel?: string;
+  /** True only when the server finds no affected employees */
   isResolved: boolean;
+  /** A warning the payroll admin chose to proceed with (never set for critical items) */
+  acknowledged?: boolean;
 }
 
 export interface AttendanceLopRecord {
@@ -68,13 +85,26 @@ export interface AttendanceLopRecord {
   name: string;
   department: string;
   totalCalendarDays: number;
+  employedDays?: number;
+  notEmployedDays?: number; // before joining / after last working day
   payableDays: number;
   presentDays: number;
   paidLeaves: number;
+  absentDays?: number;
+  unpaidLeaveDays?: number;
+  lopAutoDays?: number; // derived from attendance + unpaid leave
+  isLopOverridden?: boolean;
   lopDays: number;
   weeklyOffs: number;
   holidays: number;
   attendanceFinalized: boolean;
+  /** Employed days that are not weekly offs or holidays */
+  workingDays?: number;
+  /** Working days with no attendance record and no approved leave */
+  unmarkedDays?: number;
+  attendanceTracked?: boolean;
+  /** How unmarked days are treated: PAY (as present) or LOP */
+  unmarkedPolicy?: 'PAY' | 'LOP';
   proRataFactor: number; // e.g. 28/30 = 0.933
   isHeld?: boolean;
   holdReason?: string;
@@ -87,7 +117,9 @@ export interface VariableInputRecord {
   name: string;
   department: string;
   overtimeHours: number;
+  overtimeAutoAmount?: number; // from approved overtime records
   overtimeAmount: number;
+  isOvertimeOverridden?: boolean;
   performanceBonus: number;
   salesIncentive: number;
   revisionArrears: number;
@@ -95,6 +127,7 @@ export interface VariableInputRecord {
   oneTimeDeductions: number;
   loanEmiDeduction: number;
   reimbursementPayout: number;
+  reimbursementClaims?: Array<{ id: string; claimCode: string; title: string; amount: number }>;
 }
 
 export interface EmployeePayrollReviewRecord {
@@ -131,6 +164,8 @@ export interface EmployeePayrollReviewRecord {
   previousMonthNet: number;
   varianceAmount: number;
   variancePercentage: number;
+  /** VARIANCE, NEW_IN_PAYROLL, ZERO_NET, LOP, HELD */
+  varianceFlags?: string[];
   hasException: boolean;
   exceptionReason?: string;
   isSalaryHeld: boolean;
