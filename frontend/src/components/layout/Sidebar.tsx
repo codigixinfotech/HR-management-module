@@ -171,14 +171,13 @@ export function Sidebar({ isOpenOnMobile, onCloseMobile }: SidebarProps) {
       return mod;
     });
 
-    // Completely hide Task Management, Organization and Recruitment from sidebar menu across all
+    // Completely hide Task Management and Recruitment from sidebar menu across all
     // user logins (menu only: their routes and pages are unchanged)
     return base.filter(
       (mod) =>
         mod.key !== 'tasks' &&
         mod.key !== 'my-tasks' &&
         mod.label !== 'Task Management' &&
-        mod.key !== 'organization' &&
         mod.key !== 'recruitment'
     );
   }, [modulesForRole, enabledModuleKeysSet, isSuperAdmin, isAssessmentEnabled, user]);
